@@ -1334,13 +1334,16 @@ impl State {
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            failed("its pipeline is skipped");
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            failed("no host pipeline");
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            failed("another kind of pipeline");
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1381,6 +1384,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                failed("its index buffer has no host copy");
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1497,6 +1501,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                failed("a descriptor table found no free slots");
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -1518,6 +1523,7 @@ impl State {
                 };
                 let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                    failed("title memory by address without a view heap");
                     return false;
                 };
                 Some(ready)
@@ -1603,6 +1609,7 @@ impl State {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                            failed("an unset root view's table");
                             return false;
                         }
                         continue;
@@ -1615,6 +1622,7 @@ impl State {
                         });
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                            failed("a root view's table");
                             return false;
                         }
                         continue;
@@ -1666,6 +1674,7 @@ impl State {
                     }
                 };
                 if !self.root_uav(list, address, param, compute, writes) {
+                    failed("a root view it writes");
                     return false;
                 }
             }
@@ -3945,6 +3954,9 @@ impl State {
             _ => false,
         };
         if !ran {
+            #[cfg(feature = "diagnostics")]
+            why(&format!("prepare failed: {}", FAILED.take()));
+            #[cfg(not(feature = "diagnostics"))]
             why("prepare failed");
             return false;
         }
@@ -4530,4 +4542,17 @@ mod record_hash_tests {
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
+}
+
+// Diagnostics: why the last draw this thread prepared was dropped, for the
+// line of indirect draws dropped ("prepare failed: ...").
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static FAILED: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+#[inline]
+fn failed(_why: &'static str) {
+    #[cfg(feature = "diagnostics")]
+    FAILED.set(_why);
 }
