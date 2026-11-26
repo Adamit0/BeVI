@@ -1,9 +1,10 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
-# -Nvidia       for GeForce cards: -Safe, the driver's background shader work off, and every
-#               title buffer copy on the card (RTX 5070 Ti laptop, 2026-11-26: the faster
-#               ways were no faster there, and textures sent ahead broke the picture)
+# -Nvidia       for GeForce cards: the faster ways without textures sent ahead (they broke the
+#               picture), the driver's background shader work off, and every title buffer copy
+#               on the card (RTX 5070 Ti laptop, 2026-11-26: 113 ms a frame against 127 with
+#               -Safe, for 1.6 GB more memory); with -Safe as well, -Safe's settings
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -23,14 +24,15 @@ $settings = @{
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
 }
 if ($Nvidia) {
-    $Safe = $true
     $settings.VICTORY_D3D12_BACKGROUND = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
     $settings.VICTORY_CARD_BUFFERS_MB = '1280'
 }
-if ($Safe) {
+if ($Safe -or $Nvidia) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
-} else {
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+}
+if (-not $Safe) {
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'
+    $settings.VICTORY_UPLOAD_AHEAD = if ($Nvidia) { '0' } else { '1' }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
