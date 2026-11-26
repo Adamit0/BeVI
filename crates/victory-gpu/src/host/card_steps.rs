@@ -512,6 +512,33 @@ fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     }
 }
 
+thread_local! {
+    static OPS: std::cell::RefCell<Vec<Op>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The thread's vector of steps, empty, given back when dropped.
+struct KeptOps(Vec<Op>);
+
+impl KeptOps {
+    fn take(room: usize) -> KeptOps {
+        let mut ops = OPS.with(|o| std::mem::take(&mut *o.borrow_mut()));
+        ops.clear();
+        ops.reserve(room);
+        KeptOps(ops)
+    }
+}
+
+impl Drop for KeptOps {
+    fn drop(&mut self) {
+        let mut ops = std::mem::take(&mut self.0);
+        ops.clear();
+        // (Not a big one kept for good.)
+        if ops.capacity() <= 1 << 16 {
+            OPS.with(|o| *o.borrow_mut() = ops);
+        }
+    }
+}
+
 /// A step done on the card.
 struct Op {
     from: (Arc<Shadow>, usize),
@@ -697,7 +724,13 @@ impl Host {
             }));
             all
         };
-        let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
+        // The steps' vector is the thread's from one submission to the next:
+        // a fresh one came from pages the heap had given back, and with the
+        // machine's memory full each first write to a page waited on Windows
+        // (run av20p, 2026-11-26: a tenth of the submitting thread's samples
+        // on the store that put the first step of a page).
+        let mut ops = KeptOps::take(chosen.len());
+        let ops: &mut Vec<Op> = &mut ops.0;
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
         let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
@@ -775,6 +808,7 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
+        let ops: &Vec<Op> = ops;
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -783,7 +817,7 @@ impl Host {
         // it: a flush brings a copy up to date from the first range asked for
         // to the last, whatever the steps.)
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
-        for op in &ops {
+        for op in ops {
             let to = match &op.to {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
@@ -797,7 +831,7 @@ impl Host {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
         let mut copied = Vec::new();
-        for op in &ops {
+        for op in ops {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
                 copied.push((to.clone(), *dst, *dst + op.len));
@@ -833,7 +867,7 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
-            for op in &ops {
+            for op in ops {
                 if let To::Slot(heap, index) = &op.to
                     && *index as usize / 4 % parts == part
                 {
@@ -847,7 +881,7 @@ impl Host {
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        noted(&ops);
+        noted(ops);
         spent.end();
         Ok(Some(Taken {
             own,
