@@ -205,6 +205,26 @@ impl Detached {
     }
 }
 
+/// A flight's lists have run (the card reached its fence): those of them
+/// that ran give their descriptor tables' slots back now, not when the
+/// lists are reset some 64 submissions later ([`recycle`], `bury_lag`).
+/// The slots name nothing the card still reads, and what a slot kept
+/// alive is let go as late as before (`retire_resource`). Held so, the
+/// world's frames held 55,000 tables at once against 13,000 asked for a
+/// frame, and the slots ran out: 2,300-2,600 tables refused a frame and
+/// their draws dropped. `VICTORY_LANDED_SLOTS=0`: with the lists, as before.
+#[cfg(windows)]
+pub(crate) fn landed(lists: &mut [Detached], ran: &[usize]) {
+    if !crate::toggled!("VICTORY_LANDED_SLOTS") {
+        return;
+    }
+    for &i in ran {
+        if let Some(list) = lists.get_mut(i) {
+            list._state.tables_done();
+        }
+    }
+}
+
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
