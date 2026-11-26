@@ -59,6 +59,21 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
+    // is loaded before anything of the title or the host GPU, and fails soft;
+    // only if it offers one of them does the title render through its
+    // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
+    let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    let available = victory_hle::streamline::init(&asked);
+    let upscaler = (available.dlss || available.framegen).then_some(asked.mode);
+    if asked.any() {
+        println!(
+            "upscaling      DLSS {}, frame generation {}{}",
+            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -79,18 +94,66 @@ pub fn run(
     };
     let image = if render_height.is_some() || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") {
         anyhow::ensure!(matches!(console, Console::SeriesX), "a 1440p output needs the Series X mode");
-        native_1440p::prepare(&mut prepared, render_height)?;
+        if upscaler.is_some() {
+            match render_height {
+                Some(1080) => println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size"),
+                Some(_) => println!("display        VICTORY_RENDER_HEIGHT is left out: VICTORY_DLSS_MODE sets the scene's size"),
+                None => {}
+            }
+        }
+        // The scene is at `render_height`, or at 1440p; with an upscaler it is
+        // at the mode's scale instead, so `prepare` must leave the stock check
+        // in `prepare_upscaler` intact (it accepts the 1440p patch's 1.0).
+        let prepared_height = render_height.filter(|_| upscaler.is_none());
+        native_1440p::prepare(&mut prepared, prepared_height)?;
         // SAFETY: nothing else runs yet; the title has not asked for its
         // display modes and the card is not set up.
         unsafe {
             std::env::set_var("VICTORY_DISPLAY_MODE", "2560x1440");
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        let cache = match render_height {
-            Some(h) => format!("images/{h}p-to-1440p-sdr"),
-            None => "images/native-1440p-sdr".to_string(),
-        };
-        victory_loader::load(&prepared, &cfg.cache_subdir(&cache)?)?
+        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
+            Some((mode, Ok(()))) => {
+                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                println!(
+                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
+                    native_1440p::WIDTH,
+                    native_1440p::HEIGHT,
+                    mode.name()
+                );
+                let cache = match render_height {
+                    Some(h) => format!("images/{h}p-to-1440p-upscaler-{}-sdr", mode.name()),
+                    None => format!("images/native-1440p-upscaler-{}-sdr", mode.name()),
+                };
+                victory_loader::load(&prepared, &cfg.cache_subdir(&cache)?)?
+            }
+            other => {
+                if let Some((_, Err(e))) = other {
+                    println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                }
+                // `prepare` above ran with `prepared_height`, not the asked
+                // height: a failed upscaler patch falls back to that image.
+                let cache = match prepared_height {
+                    Some(h) => format!("images/{h}p-to-1440p-sdr"),
+                    None => "images/native-1440p-sdr".to_string(),
+                };
+                victory_loader::load(&prepared, &cfg.cache_subdir(&cache)?)?
+            }
+        }
+    } else if let Some(mode) = upscaler {
+        match native_1440p::prepare_upscaler(&mut prepared, mode) {
+            Ok(()) => {
+                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                victory_loader::load(
+                    &prepared,
+                    &cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?,
+                )?
+            }
+            Err(e) => {
+                println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                victory_loader::load(&prepared, &images)?
+            }
+        }
     } else {
         victory_loader::load(&prepared, &images)?
     };
@@ -192,7 +255,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // The title's FidelityFX calls go through ours when DLSS or frame
+    // generation is on (bound as before otherwise).
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

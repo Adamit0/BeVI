@@ -18,6 +18,8 @@ pub mod dsp;
 pub mod dstorage;
 mod read_cache;
 #[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
