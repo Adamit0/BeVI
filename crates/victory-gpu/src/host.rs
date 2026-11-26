@@ -885,7 +885,17 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            match high_performance_adapter() {
+                Some(adapter) => {
+                    let name = adapter
+                        .GetDesc1()
+                        .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+                        .unwrap_or_default();
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                    tracing::info!(adapter = %name, "host device on the high-performance GPU");
+                }
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -977,6 +987,28 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+}
+
+/// The GPU Windows ranks first for performance: the discrete GPU of a
+/// laptop with two. D3D12's default adapter is the one that drives the
+/// display, which on most such laptops is the integrated GPU; the title
+/// then ran on it unless the user had set the executable to "high
+/// performance" in Windows. `VICTORY_ADAPTER=default`: D3D12's default
+/// adapter, as before.
+fn high_performance_adapter() -> Option<IDXGIAdapter1> {
+    if std::env::var_os("VICTORY_ADAPTER").is_some_and(|v| v == "default") {
+        return None;
+    }
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 = factory
+            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            .ok()?;
+        // (Not the software adapter: that is asked for by name.)
+        let desc = adapter.GetDesc1().ok()?;
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0).then_some(adapter)
     }
 }
 

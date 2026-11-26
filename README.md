@@ -52,6 +52,10 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+`-Nvidia` is for GeForce cards: on an RTX 5070 Ti laptop the faster ways were no
+faster (146-148 ms a frame either way) and textures sent ahead broke the picture.
+On a laptop with two GPUs the title runs on the one Windows ranks fastest
+(`VICTORY_ADAPTER=default`: on the one D3D12 picks, often the integrated one).
 
 Before the first run, ahead of time (both can be stopped and go on later):
 
