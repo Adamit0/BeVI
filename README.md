@@ -56,7 +56,16 @@ something is wrong. `-RayTracing` turns the title's ray-traced indirect light on
 broke the picture there. On an RTX 5070 Ti laptop with 32 GB of RAM the world ran at
 113 ms a frame (8.8 fps) against 127 ms with `-Nvidia -Safe`, for 1.6 GB more memory;
 after about four and a half minutes the PC runs short of memory and frames of
-300-650 ms come.
+300-650 ms come. `-Nvidia` also turns on `-Render1080p`.
+
+`-Render1080p` makes the title's output 2560x1440 instead of 3840x2160 and draws
+its scene at 1920x1080, scaled up by the title's own temporal pass (DexNom's
+patch, for the one retail build in the Series X mode). On the RTX laptop the card
+then worked 40-45 ms a frame instead of 53, and frames took 100-112 ms instead of
+113: the preparation of the submissions on the CPU, about 77 ms a frame, is what
+holds most frames now. `VICTORY_NATIVE_1440P=1` draws the scene at 1440p as the
+stock image does, with the smaller output only; the card worked as long as with
+the stock image there.
 On a laptop with two GPUs the title runs on the one Windows ranks fastest
 (`VICTORY_ADAPTER=default`: on the one D3D12 picks, often the integrated one).
 
@@ -104,7 +113,7 @@ commits taken from elsewhere name the commit and its author.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
   this one started from, and the people whose pull requests it carries.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
+  cube gradients, sparse textures, the 1440p output.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
   the ambient light idea, pipeline workers, and work by romainhedouin.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.

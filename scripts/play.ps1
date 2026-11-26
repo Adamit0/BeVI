@@ -4,7 +4,12 @@
 # -Nvidia       for GeForce cards: the faster ways without textures sent ahead (they broke the
 #               picture), the driver's background shader work off, and every title buffer copy
 #               on the card (RTX 5070 Ti laptop, 2026-11-26: 113 ms a frame against 127 with
-#               -Safe, for 1.6 GB more memory); with -Safe as well, -Safe's settings
+#               -Safe, for 1.6 GB more memory); with -Safe as well, -Safe's settings; and
+#               -Render1080p
+# -Render1080p  the title's output at 2560x1440 instead of 3840x2160, its scene drawn at
+#               1920x1080 and scaled up by its own temporal pass (DexNom's patch, the one
+#               retail build): the card worked 40-45 ms a frame instead of 53. Undone with
+#               -More @{VICTORY_RENDER_1080P='0'}; VICTORY_NATIVE_1440P='1' draws the scene at 1440p
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -13,6 +18,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$Nvidia,
+    [switch]$Render1080p,
     [switch]$RayTracing,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
@@ -34,6 +40,7 @@ if (-not $Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'
     $settings.VICTORY_UPLOAD_AHEAD = if ($Nvidia) { '0' } else { '1' }
 }
+if ($Render1080p -or $Nvidia) { $settings.VICTORY_RENDER_1080P = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 

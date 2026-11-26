@@ -4,6 +4,10 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(windows)]
+#[path = "native_1440p.rs"]
+mod native_1440p;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -54,7 +58,7 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -63,7 +67,22 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
+    // A 1440p output (DexNom's native_1440p.rs), drawn at 1440p or 1080p.
+    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+    let image = if render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "a 1440p output needs the Series X mode");
+        native_1440p::prepare(&mut prepared, render_1080p)?;
+        // SAFETY: nothing else runs yet; the title has not asked for its
+        // display modes and the card is not set up.
+        unsafe {
+            std::env::set_var("VICTORY_DISPLAY_MODE", "2560x1440");
+            std::env::set_var("VICTORY_NATIVE_1440P", "1");
+        }
+        let cache = if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" };
+        victory_loader::load(&prepared, &cfg.cache_subdir(cache)?)?
+    } else {
+        victory_loader::load(&prepared, &images)?
+    };
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
