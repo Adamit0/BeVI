@@ -645,6 +645,30 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// its host copy, and the detiling that refreshes the staging buffer at
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
+/// Whether every list that samples a texture uploads it, until the first
+/// 3D frame (from NitricAcidDev's VIctory-Omega-Fork fb891164, on unless
+/// `VICTORY_INTRO_UPLOADS=0`): the intro's movies flickered between old
+/// and new pictures without it.
+fn intro_uploads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INTRO_UPLOADS").is_none_or(|v| v != "0"))
+        && !WORLD_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WORLD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// At a present: the intro's uploads end at the first frame of 128 draws
+/// or more (the intro draws a handful a frame).
+pub(crate) fn end_present(drawn: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let before = LAST.swap(drawn, Relaxed);
+    if !WORLD_STARTED.load(Relaxed) && drawn.saturating_sub(before) >= 128 {
+        WORLD_STARTED.store(true, Relaxed);
+        tracing::info!("the intro's uploads of every sampled texture ended at the first 3D frame");
+    }
+}
+
 pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
     upload_from(list, resource, 0);
 }
@@ -788,7 +812,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
     // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // Before the world (`intro_uploads`) the copy is recorded even so: a
+    // movie's picture changes every frame and the check at submission sees
+    // the next one after the list was recorded; skipped, the next list
+    // uploaded it and earlier pictures of the movie came back between the
+    // new ones.
+    if !intro_uploads() && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
