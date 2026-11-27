@@ -118,7 +118,11 @@ frame number, the latency markers (simulation, render submit, present), the
 constants and the depth and motion-vector tags in the states the submissions
 left them in (viewport 0), and frame generation is switched on; a present
 without a new upscaling (menus, loads) switches it off and clears the tags.
-Reflex low latency is on (frame generation needs it); `slReflexSleep` is not
+Reflex low latency is on while frame generation is on (it needs it), and off
+while it is ready but off: its pacing put the submitting thread to sleep in
+the present, with the card idle behind it (first boat mission, RTX 4080, 4K
+with DLSS Performance, frame generation ready but off: 25.0 frames a second
+with Reflex on, 26.8 with it off, three runs each); `slReflexSleep` is not
 called. On Series S, whose interface is a second plane, the scene plane is the
 colour without the interface and the interface plane its colour and alpha
 (premultiplied, as our composer blends them). On Series X the interface is
