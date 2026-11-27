@@ -10,7 +10,7 @@ correctly and playably on one particular PC.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
-## PainDe0Mie/VIctory: this repository
+## PainDe0Mie/BeVI: this repository
 
 Since 2026-11-24 this repository's `main` is
 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (described
