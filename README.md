@@ -1,40 +1,32 @@
-# VIctory on an RX 7900 XTX
+# BeVI Build
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
-This one is about **speed on AMD RDNA 3**: the world at 30 frames a second on
-one PC, without giving up the picture. It is not there yet.
+A compatibility layer that runs an Xbox Series title natively on Windows from
+files the user supplies, tuned for **NVIDIA GeForce cards** (RTX 50 laptops
+included). The goal: the world at 30 frames a second without giving up the
+picture. It is not there yet.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands (2026-11-25)
+## Where it stands (2026-11-28)
 
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, 1440p, the Series X profile.
+Tested on one machine: Windows 11, Intel Core Ultra 7, 32 GB of DDR5, RTX 5070 Ti
+Laptop (12 GB), the game on an external USB SSD, the Series X profile.
 
 | | |
 |---|---|
 | Menus, videos, loading screens | 30 fps |
-| Prologue, indoors | 50-75 ms a frame (13-20 fps) |
-| First mission with the boat | 46-53 ms (19-22 fps) |
-| Street chase with many cars and people | 100-165 ms (6-10 fps), single frames far longer |
-| Outdoors on foot, the camp | 60-90 ms |
-| Flying | 42-57 ms |
-| Longest session so far | 41 minutes, no crash |
-| Memory | 40-46 GB of private memory: **64 GB of RAM recommended** |
-
-It started at 280 ms a frame in the same scenes two days earlier.
+| The world (first mission), `-Nvidia` | about 90-130 ms a frame (8-11 fps) |
+| Loading into the world | about 50 s, much less on later runs with `-ReadCache` |
+| Memory | 32 GB works; with less free RAM long frames come after a few minutes |
 
 What is known to be wrong:
 
-- Trees, plants and far buildings flicker outdoors in some places.
-- Rooms with little direct light are too dark without `-RayTracing`.
 - Textures of what just came into view appear late while the title streams.
 - The first run with a new driver or a new build stutters while the driver makes
   pipelines (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
+- Rooms with little direct light are too dark without `-RayTracing`.
 
 ## How to run it
 
@@ -43,31 +35,26 @@ model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
+git clone https://github.com/PainDe0Mie/BeVI
+cd BeVI
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
+scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache game
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
-`-Nvidia` is for GeForce cards: the faster ways without textures sent ahead, which
-broke the picture there. On an RTX 5070 Ti laptop with 32 GB of RAM the world ran at
-113 ms a frame (8.8 fps) against 127 ms with `-Nvidia -Safe`, for 1.6 GB more memory;
-after about four and a half minutes the PC runs short of memory and frames of
-300-650 ms come. `-Nvidia` also turns on `-Render1080p`.
+`scripts\play.ps1` options:
 
-`-Render1080p` makes the title's output 2560x1440 instead of 3840x2160 and draws
-its scene at 1920x1080, scaled up by the title's own temporal pass (DexNom's
-patch, for the one retail build in the Series X mode). On the RTX laptop the card
-then worked 40-45 ms a frame instead of 53, and frames took 100-112 ms instead of
-113: the preparation of the submissions on the CPU, about 77 ms a frame, is what
-holds most frames now. `VICTORY_NATIVE_1440P=1` draws the scene at 1440p as the
-stock image does, with the smaller output only; the card worked as long as with
-the stock image there.
-On a laptop with two GPUs the title runs on the one Windows ranks fastest
-(`VICTORY_ADAPTER=default`: on the one D3D12 picks, often the integrated one).
+| Option | What it does |
+|---|---|
+| `-Nvidia` | The settings for GeForce cards: the faster ways without textures sent ahead (they broke the picture), the driver's background shader work off, title buffer copies on the card, and `-Render1080p` |
+| `-Render1080p` | The output at 2560x1440 and the scene drawn at 1920x1080, scaled up by the title's own temporal pass: the card works 40-45 ms a frame instead of 53 |
+| `-ReadCache game` | Keeps what the title streams from its archives in `victory-read-cache` in the game's folder; `-ReadCache <folder>` puts it where you want (a fast internal SSD is best), `off` turns it off. `VICTORY_READ_CACHE_GB` bounds it (32 GB by default) |
+| `-Safe` | Without the newest, faster ways: try it first when something is wrong |
+| `-RayTracing` | The title's ray-traced indirect light: lit interiors, about a third slower |
+| `-More @{...}` | Any other `VICTORY_...` setting |
+
+On a laptop with two GPUs the title runs on the one Windows ranks fastest (the
+RTX, not the integrated one).
 
 Before the first run, ahead of time (both can be stopped and go on later):
 
@@ -76,58 +63,42 @@ target\diag\victory.exe shaders <the shader archives>   # every shader translate
 target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
 ```
 
-Commands, debugging switches and upstream's own description:
+Commands, debugging switches and the base project's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
 ## What is different here
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 
+- **NVIDIA first**: the title runs on the discrete GPU of hybrid laptops, and the
+  settings that broke the picture on GeForce are left out by `-Nvidia`.
+- **A persistent read cache** for the title's streamed archives
+  (`VICTORY_READ_CACHE`): on a slow or USB disk the reads that the title asks again
+  and again (more than 80% of them in the world) come from a faster disk instead.
+- **A 1440p output drawn at 1080p** by the title's own upscaler.
 - **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+  (`VICTORY_THIN`), and submissions are prepared by threads of ours and joined.
+- **Card copies**: only the changed ones are looked at; descriptor slots come back
+  when the lists that used them have run.
+- **Frame record and replay** with per-pass times ([docs/replay.md](docs/replay.md)).
 
 ## Credits
 
 This is a tree of other people's work with more on top. The history is kept, and
 commits taken from elsewhere name the commit and its author.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures, the 1440p output.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **VIctory** by Marvisak and its contributors: the loader, the runtime services,
+  the Direct3D 12 back end and the shader recompiler.
+- **fxceless/victory-fork** and the people whose pull requests it carries.
+- **avatarmanz/VIctory-7900XTX**: the speed work this build started from.
+- **DexNom**: ray tracing fixes, sparse textures, the 1440p output.
+- **Belobug**: the ambient light idea, pipeline workers, renderer ports.
+- **myokex**, **Spexivus**, **joroyt**, **tightfall**, **Joshua Odom**,
+  **Geckomacabre**, **cxy0072019-sketch**, **romainhedouin**, **FQY55kai**.
+- Changes made with [Claude Code](https://claude.com/claude-code).
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
-
-ZETTROX
+GPL-3.0-or-later. See [LICENSE](LICENSE); the one file that is not covered is
+named in [docs/asset-policy.md](docs/asset-policy.md).
