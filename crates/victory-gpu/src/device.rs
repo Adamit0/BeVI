@@ -353,7 +353,13 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// pipeline, silently. What the descriptions hold is not known: the calls
 /// fail as they always did, with `out` null, and the first ones log the
 /// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// methods can be written. 0x218 is now [`pipeline::create_native_compute`]
+/// (off by default). 0x1c8's description, as dumped (run av57n): the root
+/// signature, then (pointer, size) pairs: graphics registers (0x17c-0x18c
+/// bytes), the input layout (semantic names such as POSITION, COLOR,
+/// TEXCOORD), then two programs, each GFX10 code and its metadata (a
+/// version 2 header of 0x10 bytes, then 32-byte 0x41/0x42/0x43 records as
+/// an `FSPX` program's), the first absent in some (depth only?).
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -385,6 +391,26 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
+        // VICTORY_DUMP_PIPELINES=<folder> (diagnostics): the description's
+        // words and the pieces its (pointer, size) pairs name (words 1-12),
+        // one file each, to work out what these methods are passed.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let (Some(dir), Some(w)) = (std::env::var_os("VICTORY_DUMP_PIPELINES"), &description) {
+            let dir = std::path::PathBuf::from(dir);
+            let name = |what: &str| dir.join(format!("{SLOT:x}-{calls}-{what}.bin"));
+            let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(name("desc"), bytes);
+            for pair in 0..6 {
+                let (at, size) = (w[1 + 2 * pair] as usize, w[2 + 2 * pair] as usize);
+                if at == 0 || size == 0 || size > 1 << 20 {
+                    continue;
+                }
+                let mut piece = vec![0u8; size];
+                if crate::host::read_into(at as *const u8, &mut piece) {
+                    let _ = std::fs::write(name(&format!("piece{pair}")), piece);
+                }
+            }
+        }
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
@@ -452,7 +478,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::create_native_compute as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

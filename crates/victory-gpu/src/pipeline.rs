@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -646,6 +646,136 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// A piece of a program the title passes compiled: where, how many bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Piece {
+    at: *const u8,
+    size: usize,
+}
+
+/// Device method 0x218's description: a compute program the title passes
+/// compiled, in the pieces an `FSPX` blob ([`victory_shader::native`])
+/// holds, so that they are put back into one and translated as such. As
+/// seen (words): the root signature, then (pointer, size) pairs: the
+/// pipeline registers (0x1c bytes, kind 0), the pipeline metadata (0x14,
+/// kind 1), the GFX10 code (a multiple of 0x100, in GPU memory, kind 6),
+/// the program metadata (0x18 + 32 bytes a record, kind 7); then two
+/// pointers and a 64-bit hash not read. The registers are often shared by
+/// several programs.
+#[repr(C)]
+pub(crate) struct NativeComputeDesc {
+    root: This,
+    packet: Piece,
+    pipeline: Piece,
+    code: Piece,
+    metadata: Piece,
+}
+
+/// The FSPX blob the pieces make, in an `ACCC` part of a container (as the
+/// upscaler's shaders come), or None if a piece is not readable or of an
+/// implausible size.
+fn native_compute_container(desc: &NativeComputeDesc) -> Option<Vec<u8>> {
+    const LIMIT: usize = 1 << 20;
+    let pieces = [
+        (0u32, desc.packet),
+        (1, desc.pipeline),
+        (6, desc.code),
+        (7, desc.metadata),
+    ];
+    let header = 0x10 + 16 * pieces.len();
+    let mut fspx = vec![0u8; header];
+    fspx[..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(pieces.len() as u32).to_le_bytes());
+    for (i, (kind, piece)) in pieces.into_iter().enumerate() {
+        if piece.at.is_null() || piece.size == 0 || piece.size > LIMIT {
+            return None;
+        }
+        let offset = fspx.len();
+        fspx.resize(offset + piece.size, 0);
+        #[cfg(windows)]
+        if !crate::host::read_into(piece.at, &mut fspx[offset..]) {
+            return None;
+        }
+        #[cfg(not(windows))]
+        // SAFETY: the title passes `size` bytes there.
+        fspx[offset..].copy_from_slice(unsafe { std::slice::from_raw_parts(piece.at, piece.size) });
+        let entry = 0x10 + 16 * i;
+        fspx[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
+        fspx[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+        fspx[entry + 8..entry + 12].copy_from_slice(&(piece.size as u32).to_le_bytes());
+        // 8-byte alignment for the next piece.
+        fspx.resize(fspx.len().next_multiple_of(8), 0);
+    }
+    let size = fspx.len() as u32;
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    // Checked here so that a description read wrongly fails as before (the
+    // title goes without the pipeline) and is not a pipeline that drops
+    // every dispatch.
+    if let Err(e) = victory_shader::native::fspx_program(&fspx) {
+        tracing::warn!(%e, "a compiled compute program the title passes is not understood");
+        return None;
+    }
+    // A container of that one part: "DXBC", a 16-byte digest (not
+    // checked), version 1.0, total size, part count, the part's offset,
+    // then the part (FourCC, size, data).
+    let total = 0x24 + 8 + fspx.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0x24u32.to_le_bytes());
+    out.extend_from_slice(b"ACCC");
+    out.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    out.extend_from_slice(&fspx);
+    Some(out)
+}
+
+/// Device method 0x218: a compute pipeline from a compiled program
+/// ([`NativeComputeDesc`]); `(this, desc, iid, out)`.
+pub(crate) extern "system" fn create_native_compute(
+    _: This,
+    desc: *const NativeComputeDesc,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    // `VICTORY_NATIVE_COMPUTE=1`: made. Off by default: the world was grey
+    // with every one handed out (run av57n) and with only those that
+    // translate (av58n). Without them the title draws the world well, by
+    // another way; it may want 0x1c8's graphics pipelines with these.
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_COMPUTE").is_ok_and(|v| v == "1")) {
+        return E_NOTIMPL;
+    }
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(container) = (unsafe { desc.as_ref() }).and_then(native_compute_container) else {
+        return E_NOTIMPL;
+    };
+    let program = shader("compute", &container);
+    // Only a program that translates: the title goes without one it is
+    // refused (as before), where a pipeline whose dispatches are dropped
+    // leaves what they write unwritten.
+    #[cfg(windows)]
+    if program.translated().is_none() {
+        return E_NOTIMPL;
+    }
+    hand_out(
+        vec![program],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
