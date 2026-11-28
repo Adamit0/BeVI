@@ -320,6 +320,14 @@ fn walks_structures(shaders: &[Arc<Shader>]) -> bool {
     })
 }
 
+/// The entry's name a container carries (`CS_..._Wrapped`), if one is seen.
+#[cfg(windows)]
+fn program_name(container: &[u8]) -> Option<&str> {
+    let at = container.windows(3).position(|w| matches!(w, b"CS_" | b"PS_" | b"VS_"))?;
+    let len = container[at..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+    std::str::from_utf8(&container[at..at + len]).ok()
+}
+
 /// Whether the title's pipeline `this` walks a ray-tracing structure that
 /// nothing builds: the builder is off ([`walks_structures`]).
 #[cfg(windows)]
@@ -613,6 +621,16 @@ fn hand_out(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     let walker = !builder && walks_structures(&shaders);
+    #[cfg(windows)]
+    if walker {
+        for shader in &shaders {
+            tracing::info!(
+                hash = %shader.hash,
+                name = program_name(&shader.container).unwrap_or("?"),
+                "a pipeline that walks ray-tracing structures: it runs only while the builder does"
+            );
+        }
+    }
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.

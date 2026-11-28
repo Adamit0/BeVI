@@ -79,6 +79,16 @@ in that order of size:
   back the sky; smooth surfaces glowed. Dropping any link of the chain fixed the eyes.
   Now every program that walks a structure is dropped while the builder is off
   (`walks_unbuilt`, pipeline.rs); the frame keeps its screen-space and probe reflections.
+- **Dark interiors without rays** (2026-11-28, runs av142base, av143rt, av144amb). With
+  the structure builder (`VICTORY_BVH_BUILDER=1`) the office of the first cutscenes is
+  evenly lit, walls and faces, but the run made 3.5 fps against 8.3 and reached 30.7 GB.
+  Without it the stand-in at 0.8 left only the sun's patches; everything else was near
+  black. The estimate is one bounce of what is on screen; a room's light bounces several
+  times (a factor of about 1/(1-albedo), some 2x) and comes through windows that are off
+  screen. At 2.5 walls and faces come back, outdoors is not washed out (the boat scene
+  gains light on faces in shade), and the frame time is the same. Still short of rays:
+  tints follow the brightest thing on screen (orange in the office), a backlit face stays
+  dark, and the night party stays nearly black. play.ps1 now sets 2.5.
 - **Every ray missed**: the dispatch flag that says counts are threads, not groups.
 
 ## Measured and not worth it

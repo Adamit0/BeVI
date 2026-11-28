@@ -27,7 +27,9 @@ What is known to be wrong:
 - Textures of what just came into view appear late while the title streams.
 - The first run with a new driver or a new build stutters while the driver makes
   pipelines (`victory warm` makes them ahead).
-- Rooms with little direct light are too dark without `-RayTracing`.
+- Rooms with little direct light are darker without `-RayTracing` (the stand-in for
+  its indirect light sees only what is on screen: no sky through a window behind the
+  camera); night rooms stay nearly black.
 - Memory: the world takes 26-28 GB of the PC's memory; with 32 GB little is left
   and the title waits on the disk more (textures late, loading mid-scene).
 - Some faces in cutscenes (the woman with sunglasses) look speckled.
@@ -59,7 +61,7 @@ scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache local
 | `-RenderHeight 720` or `900` | As `-Render1080p`, the scene drawn at 1280x720 or 1600x900: the card works about half as long as at 1080p, the picture is softer. The frame is then held by the CPU side, not the card |
 | `-ReadCache local` | Keeps what the title streams from its archives in `victory-read-cache` in your local app data (the system disk): the world comes about 80 s sooner, and later runs stream less from a slow or USB disk. `game` puts it in the game's folder (only useful if that disk is fast), `<folder>` where you want, `off` turns it off. `VICTORY_READ_CACHE_GB` bounds it (32 GB by default) |
 | `-Safe` | Without the newest, faster ways: try it first when something is wrong |
-| `-RayTracing` | The title's ray-traced indirect light: lit interiors, about a third slower |
+| `-RayTracing` | The title's ray-traced indirect light: lit interiors, less than half the speed (3.5 fps against 8-9 in one run) |
 | `-More @{...}` | Any other `VICTORY_...` setting |
 
 On a laptop with two GPUs the title runs on the one Windows ranks fastest (the
