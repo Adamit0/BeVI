@@ -136,6 +136,22 @@ in that order of size:
   halved in one run and doubled in the other, the fault handler's hold grew in both. The change of
   protection is not what holds the lock there. Not kept.
 
+- Why textures and models come late (RTX 5070 Ti laptop, 9-10 fps, runs av135-av139 with
+  `VICTORY_DSTORAGE_LOG`, 2026-11-28). A streaming request is read and inflated in 0 ms
+  in the median (3 at the 90th hundredth, 30 at the 99th). The time goes around it:
+  waiting for a worker, 7 ms in the median but 100-120 at the 90th and 400 at the 99th,
+  in bursts of 20,000-40,000 requests in 10 s with all 20 workers busy and hundreds
+  waiting; and the title's own steps, which go once a frame: from enqueued to submitted
+  (60-85 ms at the 90th) and from the status written to the title seeing it (100-135 at
+  the 90th, 500-800 at the 99th). A model or texture that comes in several steps (small
+  levels first) pays these per step, about four frames each. In the world a worker
+  inflates zlib at 9-17 ms a megabyte against 2-4 before it: the rest of the process
+  holds the processors. Not worth it: workers at normal priority (the waits the same,
+  frames 10% longer) and the title's idle threads lifted to below normal
+  (`VICTORY_TITLE_PRIORITIES` unset): one run had no status seen over 1 s late, the
+  next had 12, as runs with them kept idle (10, 19). Shorter frames are what brings
+  them sooner.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
