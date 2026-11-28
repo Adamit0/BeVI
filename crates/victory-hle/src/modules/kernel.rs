@@ -434,6 +434,205 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// `GROUP_AFFINITY`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+/// What the title asks of its threads' processors. It lays its threads out
+/// over the processors that `GetLogicalProcessorInformation` reports, as it
+/// would over the console's cores: groups of them held to processors 0-7,
+/// 8-12, 13 or 0-13 (run av91aff), never 14-19. On a processor with two
+/// kinds of cores some of those are slow ones (on the Core Ultra 7 255HX of
+/// the test laptop the fast ones are 0, 1, 6-9, 18 and 19), and a thread
+/// held to them stays there however idle the fast ones are.
+/// `VICTORY_TITLE_AFFINITY`: unset or `keep`: as the title asks; `off`: not
+/// asked of the system, the scheduler places them (the title is told it was
+/// done); `fast`: the title's processor n is the system's n-th fastest. With
+/// diagnostics `VICTORY_AB=..,VICTORY_TITLE_AFFINITY` turns that (`off` if
+/// unset) on and off while the title runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Affinity {
+    Keep,
+    Off,
+    Fast,
+}
+
+fn title_affinity() -> Affinity {
+    static ASKED: std::sync::OnceLock<Affinity> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_TITLE_AFFINITY").as_deref().map(str::trim) {
+        Ok("off") => Affinity::Off,
+        Ok("fast") => Affinity::Fast,
+        _ => Affinity::Keep,
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = victory_gpu::switched("VICTORY_TITLE_AFFINITY") {
+        return match (on, asked) {
+            (false, _) => Affinity::Keep,
+            (true, Affinity::Keep) => Affinity::Off,
+            (true, other) => other,
+        };
+    }
+    asked
+}
+
+/// The system's processors of group 0, the fastest first (by efficiency
+/// class, then number).
+fn processors_fastest_first() -> &'static [u8] {
+    static ORDER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(|| {
+        type Get = extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+        let get = crate::modules::files::host!("kernel32.dll", "GetSystemCpuSetInformation": Get);
+        // The current process's pseudo handle.
+        let process = -1isize as *mut c_void;
+        let mut bytes = 0u32;
+        get(std::ptr::null_mut(), 0, &mut bytes, process, 0);
+        let mut buffer = vec![0u8; bytes as usize];
+        let mut sets: Vec<(u8, u8)> = Vec::new();
+        if bytes > 0 && get(buffer.as_mut_ptr(), bytes, &mut bytes, process, 0) != 0 {
+            // SYSTEM_CPU_SET_INFORMATION: Size, Type, then Id (u32), Group
+            // (u16), LogicalProcessorIndex, CoreIndex, LastLevelCacheIndex,
+            // NumaNodeIndex, EfficiencyClass (a byte each).
+            let mut at = 0usize;
+            while at + 20 <= bytes as usize {
+                let word = |i: usize| u32::from_le_bytes([buffer[i], buffer[i + 1], buffer[i + 2], buffer[i + 3]]);
+                let size = word(at) as usize;
+                if size == 0 {
+                    break;
+                }
+                if u16::from_le_bytes([buffer[at + 12], buffer[at + 13]]) == 0 {
+                    sets.push((buffer[at + 14], buffer[at + 18]));
+                }
+                at += size;
+            }
+        }
+        sets.sort_by_key(|&(processor, class)| (std::cmp::Reverse(class), processor));
+        let order: Vec<u8> = sets.into_iter().map(|s| s.0).collect();
+        tracing::info!(?order, "processors, the fastest first (VICTORY_TITLE_AFFINITY=fast)");
+        order
+    })
+}
+
+/// The title's processors put on the system's fastest ones.
+fn fastest(mask: usize) -> usize {
+    let order = processors_fastest_first();
+    let mut to = 0usize;
+    for bit in 0..usize::BITS as usize {
+        if mask >> bit & 1 != 0 {
+            to |= 1 << order.get(bit).copied().map_or(bit, usize::from);
+        }
+    }
+    to & all_processors()
+}
+
+/// What is asked of the system for what the title asks; `None`: nothing.
+fn affinity_for(wanted: GroupAffinity, how: Affinity) -> Option<GroupAffinity> {
+    match how {
+        Affinity::Keep => Some(wanted),
+        _ if wanted.group != 0 || wanted.mask == 0 => Some(wanted),
+        Affinity::Off => None,
+        Affinity::Fast => Some(GroupAffinity { mask: fastest(wanted.mask).max(1), ..wanted }),
+    }
+}
+
+/// The threads the title asked processors of, and what it asked: for the
+/// A/B, which asks again when the switch changes.
+#[cfg(feature = "diagnostics")]
+static ASKED_AFFINITY: std::sync::Mutex<Vec<(usize, GroupAffinity)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`title_affinity`].
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    asked: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    type Set = extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32;
+    let set = crate::modules::files::host!("kernel32.dll", "SetThreadGroupAffinity": Set);
+    if asked.is_null() {
+        return set(thread, asked, previous);
+    }
+    // SAFETY: checked non-null; the title passes a GROUP_AFFINITY.
+    let wanted = unsafe { *asked };
+    let how = title_affinity();
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+        // SAFETY: a thread handle of the title's.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+        tracing::info!(
+            thread = id,
+            mask = format_args!("{:#x}", wanted.mask),
+            group = wanted.group,
+            ?how,
+            "the title asks processors of a thread (VICTORY_TITLE_AFFINITY)"
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    if victory_gpu::switched("VICTORY_TITLE_AFFINITY").is_some() {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut own: *mut c_void = std::ptr::null_mut();
+        // SAFETY: our own process's handles; ours is kept for the A/B.
+        let ok = unsafe {
+            DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &mut own, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if ok != 0 {
+            let mut asked = ASKED_AFFINITY.lock().unwrap_or_else(|e| e.into_inner());
+            if asked.is_empty() {
+                std::thread::Builder::new().name("victory-affinity-ab".into()).spawn(affinity_ab).ok();
+            }
+            asked.push((own as usize, wanted));
+        }
+    }
+    match affinity_for(wanted, how) {
+        Some(to) => set(thread, &to, previous),
+        None => {
+            if !previous.is_null() {
+                // SAFETY: the title passes room for one.
+                unsafe { previous.write(GroupAffinity { mask: all_processors(), ..Default::default() }) };
+            }
+            1
+        }
+    }
+}
+
+/// The processors of the process (group 0).
+fn all_processors() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: our own process; two words to write.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    process
+}
+
+/// While the title runs: when the A/B switch changes, the threads are asked
+/// again for what the title asked, or for all processors.
+#[cfg(feature = "diagnostics")]
+fn affinity_ab() {
+    type Set = extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32;
+    let set = crate::modules::files::host!("kernel32.dll", "SetThreadGroupAffinity": Set);
+    let mut was = title_affinity();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let how = title_affinity();
+        if how == was {
+            continue;
+        }
+        was = how;
+        let asked = ASKED_AFFINITY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let all = GroupAffinity { mask: all_processors(), ..Default::default() };
+        let mut done = 0;
+        for (thread, wanted) in &asked {
+            let to = affinity_for(*wanted, how).unwrap_or(all);
+            done += set(*thread as *mut c_void, &to, std::ptr::null_mut());
+        }
+        tracing::info!(?how, threads = asked.len(), done, "the title's thread processors asked again (A/B)");
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +641,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +669,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }

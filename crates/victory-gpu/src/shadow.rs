@@ -1617,7 +1617,14 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    #[allow(unused_mut)]
+    let mut threads = (wide_threads() + 1).min(n);
+    // Diagnostics: this thread and two kept ones only, while the title runs
+    // (`crate::ab`): the refreshes wait for the write watch's one lock.
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_WIDE_FEW") == Some(true) {
+        threads = threads.min(3);
+    }
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
