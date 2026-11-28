@@ -1132,6 +1132,24 @@ fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// [`log`] on a thread of its own, so that the thread that shows frames does
+/// not wait for it: its census of the title's textures (tens of thousands,
+/// a lock each) took 20-57 ms every 5 s there (run av63p). One at a time:
+/// while one runs, the next is left out (its counts go to the one after).
+pub(crate) fn log_aside(frames: f64) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("victory-stats".into()).spawn(move || {
+        log(frames);
+        BUSY.store(false, Relaxed);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Relaxed);
+    }
+}
+
 /// Logs the counters per frame, and the ranges that took most bytes. The
 /// counters run from line to line, so they are divided by the frames
 /// presented since the last line, not by `frames` (the frames of the last

@@ -172,6 +172,7 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    let _flush = victory_core::logging::FlushOnDrop;
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

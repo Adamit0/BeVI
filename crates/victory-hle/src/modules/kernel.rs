@@ -559,6 +559,7 @@ mod host {
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        victory_loader::flush_log();
         // SAFETY: see above.
         unsafe { crt_exit(code) }
     }
@@ -569,6 +570,7 @@ mod host {
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        victory_loader::flush_log();
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
     }

@@ -67,3 +67,9 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+/// Waits until every line logged so far is written (before the process
+/// ends; see `victory_core::logging`).
+pub fn flush_log() {
+    victory_core::logging::flush();
+}

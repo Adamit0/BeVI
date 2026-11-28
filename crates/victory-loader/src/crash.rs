@@ -64,6 +64,8 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
+    // What was logged before, first.
+    victory_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
