@@ -200,6 +200,14 @@ in that order of size:
   serializes is `VirtualProtect` itself (one address space, about 1,000 protection
   changes a frame), not our lock. Code removed. Only fewer protection changes would help.
 
+- Side threads of the frame (run av153sw, 2026-11-28). The submitting thread waits about
+  7 ms a frame at the end of a submission for the heaps' records, and the title's list
+  close waits 5-11 ms for the pass over the heap's views. A round of the heaps' records
+  1 ms after a submission instead of 4 (`VICTORY_HEAP_SYNC_EARLY`) did not change that
+  wait: removed. The pass now joins its copies' spans on the view threads
+  (`VICTORY_SPANS_WIDE`, on): 2.1-3.6 ms a pass where one thread took 3.4-5 ms. The
+  close waits did not move visibly, and the frames of that run were all loading.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the

@@ -739,6 +739,36 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Per host copy, the span of title memory its views cover.
+type Spans = crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
+
+/// Slots of [`HeapRanges`] a thread joins at a time.
+const SPAN_SLOTS: usize = 8192;
+
+/// Adds `ranges` to `spans`; how many there were.
+fn join_spans<'a>(spans: &mut Spans, ranges: impl Iterator<Item = &'a (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) -> u32 {
+    let mut views = 0u32;
+    for (shadow, from, to) in ranges {
+        views += 1;
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        span.1 = span.1.min(*from);
+        span.2 = span.2.max(*to);
+    }
+    views
+}
+
+/// Whether the pass joins its spans on several threads
+/// (`VICTORY_SPANS_WIDE=0`: on one, as before).
+fn spans_wide() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPANS_WIDE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_WIDE").is_none_or(|v| v != "0"))
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -843,16 +873,33 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
+    // Per host copy, the span its picked views cover: some slots at a time
+    // on several threads, then put together (7 ms a pass of one thread at
+    // 96,000 views of 4,300 copies, run av145prof).
+    let (spans, views) = if spans_wide() {
+        let pieces: Vec<_> = ranges.0.chunks(SPAN_SLOTS).collect();
+        let parts: Vec<std::sync::OnceLock<(Spans, u32)>> = pieces.iter().map(|_| Default::default()).collect();
+        crate::land::each_view(false, pieces.len(), &|n| {
+            let mut spans = Spans::default();
+            let views = join_spans(&mut spans, pieces[n].iter().flatten());
+            let _ = parts[n].set((spans, views));
+        });
+        let mut parts = parts.into_iter().filter_map(std::sync::OnceLock::into_inner);
+        let (mut spans, mut views) = parts.next().unwrap_or_default();
+        for (part, n) in parts {
+            views += n;
+            for (key, (shadow, from, to)) in part {
+                let span = spans.entry(key).or_insert_with(|| (shadow, from, to));
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            }
+        }
+        (spans, views)
+    } else {
+        let mut spans = Spans::default();
+        let views = join_spans(&mut spans, ranges.ranges());
+        (spans, views)
+    };
     drop(kept);
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
