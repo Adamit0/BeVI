@@ -1,9 +1,9 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
-# -Nvidia       for GeForce cards: the faster ways without textures sent ahead (they broke the
-#               picture), the driver's background shader work off, and every title buffer copy
-#               on the card (RTX 5070 Ti laptop, 2026-11-26: 113 ms a frame against 127 with
+# -Nvidia       for GeForce cards: the faster ways (textures sent ahead too since 2026-11-28:
+#               in an A/B half as many blocks that blink or pop, frames the same), the driver's
+#               background shader work off, and every title buffer copy on the card (RTX 5070 Ti laptop, 2026-11-26: 113 ms a frame against 127 with
 #               -Safe, for 1.6 GB more memory); with -Safe as well, -Safe's settings; and
 #               -Render1080p
 # -Render1080p  the title's output at 2560x1440 instead of 3840x2160, its scene drawn at
@@ -49,7 +49,7 @@ if ($Safe -or $Nvidia) {
 }
 if (-not $Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'
-    $settings.VICTORY_UPLOAD_AHEAD = if ($Nvidia) { '0' } else { '1' }
+    $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($Render1080p -or $Nvidia) { $settings.VICTORY_RENDER_1080P = '1' }
 if ($RenderHeight) { $settings.VICTORY_RENDER_HEIGHT = "$RenderHeight" }

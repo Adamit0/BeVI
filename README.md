@@ -54,7 +54,7 @@ scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache local
 
 | Option | What it does |
 |---|---|
-| `-Nvidia` | The settings for GeForce cards: the faster ways without textures sent ahead (they broke the picture), the driver's background shader work off, title buffer copies on the card, and `-Render1080p` |
+| `-Nvidia` | The settings for GeForce cards: the faster ways (textures sent ahead included), the driver's background shader work off, title buffer copies on the card, and `-Render1080p` |
 | `-Render1080p` | The output at 2560x1440 and the scene drawn at 1920x1080, scaled up by the title's own temporal pass: the card works 40-45 ms a frame instead of 53 |
 | `-RenderHeight 720` or `900` | As `-Render1080p`, the scene drawn at 1280x720 or 1600x900: the card works about half as long as at 1080p, the picture is softer. The frame is then held by the CPU side, not the card |
 | `-ReadCache local` | Keeps what the title streams from its archives in `victory-read-cache` in your local app data (the system disk): the world comes about 80 s sooner, and later runs stream less from a slow or USB disk. `game` puts it in the game's folder (only useful if that disk is fast), `<folder>` where you want, `off` turns it off. `VICTORY_READ_CACHE_GB` bounds it (32 GB by default) |

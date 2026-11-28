@@ -152,6 +152,14 @@ in that order of size:
   next had 12, as runs with them kept idle (10, 19). Shorter frames are what brings
   them sooner.
 
+- Textures sent ahead (`VICTORY_UPLOAD_AHEAD=1`) on the RTX laptop again (run av141ab,
+  20 s A/B phases, `VICTORY_POP_WATCH` over the world, 2026-11-28): blocks that blink for a
+  frame 0.21 a frame against 0.48, blocks that pop on a still picture 0.25 against 0.44,
+  frames the same (89 against 84 ms over the world's phases, within the noise). The
+  pictures it saved show nothing broken, and "a texture picked by index changed after its
+  upload" came 14 times in a run against 33-111. What broke the picture on 2026-11-26 is
+  gone with the fixes since; `-Nvidia` sends textures ahead now.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
