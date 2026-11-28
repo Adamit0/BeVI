@@ -111,6 +111,15 @@ in that order of size:
 - Card copies of title buffers from 1 MiB instead of 64 KiB: frames of 130-139 ms, the
   submitting thread waiting 57 ms for the card, which read the buffers over the bus.
 
+- Pooled card hashes (`VICTORY_POOLED_HASHES`, on): the hashes of a copy in the card's memory
+  were a committed buffer each, 64 KiB of the card's memory at the least for some hundred bytes,
+  made resident on the submitting thread. Some 3,100 were alive late in run av127 (about 190 MB);
+  now they are pieces of 4 MiB buffers (one held them all). The submitting thread's time for
+  copies in the card's memory did not move (8.1 against 8.3 ms, 9.6 against 9.6).
+- Opening a faulted guard with the guards' lock let go (runs av124, av125): the waits for the lock
+  halved in one run and doubled in the other, the fault handler's hold grew in both. The change of
+  protection is not what holds the lock there. Not kept.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the

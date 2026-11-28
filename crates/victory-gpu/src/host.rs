@@ -4268,11 +4268,7 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
-                Some(before)
-            }) {
+            if shadow.card_make_before(|size| self.card_hashes(crate::shadow::card_hash_bytes(size))) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
@@ -4347,7 +4343,7 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before);
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -4471,7 +4467,7 @@ impl Host {
                             continue;
                         };
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before);
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
@@ -8751,7 +8747,8 @@ impl Meter {
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); hashes in {} buffers of their own and {} pieces \
+                     of {} shared ones (VICTORY_POOLED_HASHES)",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
@@ -8761,7 +8758,10 @@ impl Meter {
                     per_frame(3),
                     per_frame(4) / 1e6,
                     per_frame(5),
-                    per_frame(6) / 1e3
+                    per_frame(6) / 1e3,
+                    HASHES[0].load(Ordering::Relaxed),
+                    HASHES[1].load(Ordering::Relaxed),
+                    HASHES[2].load(Ordering::Relaxed),
                 );
             }
             tracing::info!(
@@ -9322,6 +9322,37 @@ impl Host {
         }
     }
 
+    /// Card-side hashes of `bytes` for a copy in the card's memory
+    /// ([`CardHashes`]).
+    fn card_hashes(&self, bytes: u64) -> Option<CardHashes> {
+        let own = || {
+            let buffer = self.uav_buffer(bytes)?;
+            name(&buffer, || "title buffer on the card, hashes of its pieces".into());
+            HASHES[0].fetch_add(1, Ordering::Relaxed);
+            Some(CardHashes { buffer, at: 0, class: None })
+        };
+        let class = bytes.max(CardHashes::LEAST).next_power_of_two().trailing_zeros() - CardHashes::LEAST.trailing_zeros();
+        let size = CardHashes::LEAST << class;
+        if !pooled_hashes() || size > CardHashes::CHUNK / 4 {
+            return own();
+        }
+        let mut pool = HASH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        HASHES[1].fetch_add(1, Ordering::Relaxed);
+        if let Some((buffer, at)) = pool.free[class as usize].pop() {
+            return Some(CardHashes { buffer, at, class: Some(class as u8) });
+        }
+        if pool.chunk.as_ref().is_none_or(|(_, used)| used + size > CardHashes::CHUNK) {
+            let buffer = self.uav_buffer(CardHashes::CHUNK)?;
+            name(&buffer, || "title buffers on the card, hashes of their pieces".into());
+            pool.chunk = Some((buffer, 0));
+            HASHES[2].fetch_add(1, Ordering::Relaxed);
+        }
+        let (buffer, used) = pool.chunk.as_mut()?;
+        let at = *used;
+        *used += size;
+        Some(CardHashes { buffer: buffer.clone(), at, class: Some(class as u8) })
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
@@ -9370,6 +9401,63 @@ impl Host {
             }
         }
     }
+}
+
+/// The hashes of the 64 KiB pieces of a copy in the card's memory as its
+/// shaders found them (`Shadow::card_make_before`): a piece of a buffer in
+/// the card's memory that shaders write, of a size class
+/// ([`pooled_hashes`]), or one of its own.
+pub(crate) struct CardHashes {
+    buffer: ID3D12Resource,
+    at: u64,
+    /// Of [`HASH_POOL`]'s, or `None`: the buffer is its own.
+    class: Option<u8>,
+}
+
+impl CardHashes {
+    /// The least size class; a power of two.
+    const LEAST: u64 = 256;
+    /// The buffers the classes are cut from.
+    const CHUNK: u64 = 4 << 20;
+
+    pub(crate) fn address(&self) -> u64 {
+        // SAFETY: a live buffer.
+        unsafe { self.buffer.GetGPUVirtualAddress() + self.at }
+    }
+}
+
+impl Drop for CardHashes {
+    fn drop(&mut self) {
+        // (When the copy goes: no list in the air holds it.)
+        HASHES[usize::from(self.class.is_some())].fetch_sub(1, Ordering::Relaxed);
+        if let Some(class) = self.class {
+            let mut pool = HASH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.free[class as usize].push((self.buffer.clone(), self.at));
+        }
+    }
+}
+
+/// [`CardHashes`] alive: with buffers of their own, pieces of shared ones;
+/// the shared buffers made.
+static HASHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The size classes' pieces let go, and the buffer they are cut from now.
+struct HashPool {
+    free: [Vec<(ID3D12Resource, u64)>; 16],
+    chunk: Option<(ID3D12Resource, u64)>,
+}
+
+static HASH_POOL: Mutex<HashPool> = Mutex::new(HashPool { free: [const { Vec::new() }; 16], chunk: None });
+
+/// Whether the hashes of copies in the card's memory are cut from larger
+/// buffers (`VICTORY_POOLED_HASHES=0`: a buffer each, as before).
+///
+/// Each was a buffer of its own, made and made resident on the submitting
+/// thread when shader writes were first declared for the copy: a few hundred
+/// bytes to some kilobytes, at 64 KiB of the card's memory each, and 3.5% of
+/// that thread's time in the world (run 104's profile).
+fn pooled_hashes() -> bool {
+    crate::toggled!("VICTORY_POOLED_HASHES")
 }
 
 /// For adapters without device-removed data (the software one): the last
