@@ -715,6 +715,76 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    // The mappings at host addresses, by the file they show (none: memory
+    // of the paging file, a section of ours or the driver's), committed and
+    // in memory.
+    let mut named: HashMap<usize, String> = HashMap::new();
+    let mut files: HashMap<String, [u64; 3]> = HashMap::new();
+    let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
+    let mut keys: Vec<(String, u64)> = Vec::with_capacity(4096);
+    let mut ask = |asked: &mut Vec<[usize; 2]>, keys: &mut Vec<(String, u64)>, files: &mut HashMap<String, [u64; 3]>| {
+        use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: our own process; `asked` holds that many entries of two
+        // words each, as the call fills them in.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
+        } != 0;
+        if ok {
+            for (a, (key, bytes)) in asked.iter().zip(keys.iter()) {
+                if a[1] & 1 != 0 {
+                    files.entry(key.clone()).or_default()[1] += bytes;
+                }
+            }
+        }
+        asked.clear();
+        keys.clear();
+    };
+    for r in regions.iter().filter(|r| r.3 && kind(r) == 8) {
+        let name = named
+            .entry(r.0)
+            .or_insert_with(|| {
+                use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                let mut buffer = [0u16; 512];
+                // SAFETY: our own process; the buffer's length is passed.
+                let n = unsafe {
+                    K32GetMappedFileNameW(GetCurrentProcess(), r.0 as *const _, buffer.as_mut_ptr(), buffer.len() as u32)
+                } as usize;
+                if n == 0 {
+                    "(no file)".to_string()
+                } else {
+                    let full = String::from_utf16_lossy(&buffer[..n]);
+                    full.rsplit('\\').next().unwrap_or(&full).to_string()
+                }
+            })
+            .clone();
+        let entry = files.entry(name.clone()).or_default();
+        entry[0] += r.2 as u64;
+        entry[2] += 1;
+        let mut offset = 0;
+        while offset < r.2 {
+            asked.push([r.1 + offset, 0]);
+            keys.push((name.clone(), STEP.min(r.2 - offset) as u64));
+            if asked.len() == 4096 {
+                ask(&mut asked, &mut keys, &mut files);
+            }
+            offset += STEP;
+        }
+    }
+    if !asked.is_empty() {
+        ask(&mut asked, &mut keys, &mut files);
+    }
+    let mut files: Vec<(String, [u64; 3])> = files.into_iter().collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.1[1]));
+    let text: Vec<String> = files
+        .iter()
+        .take(12)
+        .map(|(name, [bytes, present, regions])| {
+            format!("{name}: {} MB ({} MB in memory, {regions} regions)", bytes >> 20, present >> 20)
+        })
+        .collect();
+    tracing::info!("memory map, mappings at host addresses by file: {}", text.join("; "));
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate

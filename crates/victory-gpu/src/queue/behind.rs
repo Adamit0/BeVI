@@ -620,7 +620,13 @@ fn runs_most() -> usize {
 /// 0: both are).
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
+    let most = *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1));
+    // Diagnostics: 1 and 2 while the title runs (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_FRAMES") {
+        return if on { 2 } else { 1 };
+    }
+    most
 }
 
 fn number(name: &str) -> Option<usize> {
