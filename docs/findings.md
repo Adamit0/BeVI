@@ -92,6 +92,18 @@ in that order of size:
   bookkeeping was paged out), page protections 8, threads woken but not yet running 13-15.
   A/B phase lines now give the three longest frames and the time in frames of 150 ms and
   more, since the median hides these.
+- Found and fixed: the read cache's file was read by the 20 streaming workers through one
+  synchronous handle, and the system lets one read through such a handle at a time. A read
+  took 2.7 ms in the median (13.6 at the 99th hundredth) while the title streamed; with a
+  handle for each worker 0.28 ms (3.8), and 14-23% less time in frames of 150 ms and more
+  in two A/B runs. The source files had such handles already.
+- Not the cause of long frames: paging. Phases with many seconds of long frames had no pages
+  read back at all, others with 40,000 a second had none.
+- Fewer streaming requests at once (6 of 20): the title then waits for its reads, much worse.
+- Streaming workers below normal priority (`VICTORY_DSTORAGE_LOW`, on): the title's threads,
+  pinned to 14 of 20 processors, waited 23 ms a long frame to run once woken. 12% less time
+  in long frames, 6% shorter frames over two A/B runs. (The world's first A/B phase is
+  always the "off" one and holds the arrival's stall: leave it out when comparing.)
 
 ## What is next
 

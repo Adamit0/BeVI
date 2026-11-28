@@ -801,6 +801,35 @@ pub(crate) mod stream_log {
     }
 }
 
+/// Puts this worker under the title's threads (`VICTORY_DSTORAGE_LOW=0`:
+/// not; an A/B switch in diagnostics builds): the title pins its threads to 14 of the 20 processors, and in
+/// the frames of 100 ms and more of run av118tl its threads waited 23 ms a
+/// frame to run once woken, beside 20 workers that decode at the normal
+/// priority. Fewer workers (6) made the title wait for its reads instead.
+/// Below normal, they still take what the title leaves: in two A/B runs
+/// (av119low, av120low; the world's first phases left out) 12% less time
+/// in frames of 150 ms and more, frames 6% shorter.
+fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    thread_local! {
+        static LOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOW").is_none_or(|v| v != "0"));
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let low = victory_gpu::switched("VICTORY_DSTORAGE_LOW").unwrap_or(on);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let low = on;
+    if LOW.get() != low {
+        LOW.set(low);
+        let priority = if low { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -810,6 +839,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        lower_priority();
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
@@ -1440,6 +1470,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
+        let _zlib = victory_gpu::timeline::span("streaming: zlib");
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
@@ -1447,10 +1478,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => {
+            let _bc = victory_gpu::timeline::span("streaming: BCPack");
+            bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+            .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
+        None => {
+            let _zlib = victory_gpu::timeline::span("streaming: zlib");
+            inflate(&source, out).map_err(|hr| fail(hr, "zlib"))
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1580,6 +1617,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .state
         .files;
     let started = std::time::Instant::now();
+    let _reading = victory_gpu::timeline::span("streaming: reading the file");
     let (mut done, mut tries) = (0, 0);
     let result = loop {
         if done == out.len() {
@@ -1630,11 +1668,14 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
+        let opening = victory_gpu::timeline::span("streaming: opening the destination");
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        opening.end();
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
+        let _closing = victory_gpu::timeline::span("streaming: telling the GPU side");
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1682,6 +1723,7 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
+        let _told = victory_gpu::timeline::span("streaming: telling the GPU side");
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }

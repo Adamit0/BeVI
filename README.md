@@ -90,7 +90,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
   settings that broke the picture on GeForce are left out by `-Nvidia`.
 - **A persistent read cache** for the title's streamed archives
   (`VICTORY_READ_CACHE`): on a slow or USB disk the reads that the title asks again
-  and again (more than 80% of them in the world) come from a faster disk instead.
+  and again (more than 80% of them in the world) come from a faster disk instead. Each
+  streaming worker reads it through a handle of its own (one shared handle let one
+  read through at a time), and the workers run below the title's threads.
 - **A 1440p output drawn at 1080p** by the title's own upscaler.
 - **List calls are written down, not carried out, on the title's threads**
   (`VICTORY_THIN`), and submissions are prepared by threads of ours and joined.
