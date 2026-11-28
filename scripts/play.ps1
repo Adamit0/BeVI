@@ -15,8 +15,10 @@
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Victory      the path of a victory.exe built elsewhere (cargo --target-dir)
 # -ReadCache    keeps what the title streams from its archives in a cache folder on a faster
-#               disk, so later runs read it from there: 'game' (victory-read-cache in the game's
-#               folder), a folder of your choice, or 'off'. VICTORY_READ_CACHE_GB bounds it (32)
+#               disk, so later runs read it from there: 'local' (victory-read-cache in your
+#               local app data, on the system disk: best when the game is on a slow or USB disk),
+#               'game' (victory-read-cache in the game's folder), a folder of your choice, or 'off'.
+#               VICTORY_READ_CACHE_GB bounds it (32)
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -49,7 +51,12 @@ if (-not $Safe) {
 if ($Render1080p -or $Nvidia) { $settings.VICTORY_RENDER_1080P = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($ReadCache) {
-    $settings.VICTORY_READ_CACHE = switch ($ReadCache) { 'game' { '1' } 'off' { '0' } default { $ReadCache } }
+    $settings.VICTORY_READ_CACHE = switch ($ReadCache) {
+        'game' { '1' }
+        'local' { Join-Path $env:LOCALAPPDATA 'victory-read-cache' }
+        'off' { '0' }
+        default { $ReadCache }
+    }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 

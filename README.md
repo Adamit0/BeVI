@@ -27,6 +27,12 @@ What is known to be wrong:
 - The first run with a new driver or a new build stutters while the driver makes
   pipelines (`victory warm` makes them ahead).
 - Rooms with little direct light are too dark without `-RayTracing`.
+- Memory: the world takes 26-28 GB of the PC's memory; with 32 GB little is left
+  and the title waits on the disk more (textures late, loading mid-scene).
+- Two of the console's ways to make pipelines from compiled programs (device
+  methods 0x1c8 and 0x218) are not done; the title draws without them by
+  another way. 0x218 can be tried with `VICTORY_NATIVE_COMPUTE=1`, but the
+  world comes out grey with it.
 
 ## How to run it
 
@@ -39,7 +45,7 @@ git clone https://github.com/PainDe0Mie/BeVI
 cd BeVI
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache game
+scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache local
 ```
 
 `scripts\play.ps1` options:
@@ -48,7 +54,7 @@ scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache game
 |---|---|
 | `-Nvidia` | The settings for GeForce cards: the faster ways without textures sent ahead (they broke the picture), the driver's background shader work off, title buffer copies on the card, and `-Render1080p` |
 | `-Render1080p` | The output at 2560x1440 and the scene drawn at 1920x1080, scaled up by the title's own temporal pass: the card works 40-45 ms a frame instead of 53 |
-| `-ReadCache game` | Keeps what the title streams from its archives in `victory-read-cache` in the game's folder; `-ReadCache <folder>` puts it where you want (a fast internal SSD is best), `off` turns it off. `VICTORY_READ_CACHE_GB` bounds it (32 GB by default) |
+| `-ReadCache local` | Keeps what the title streams from its archives in `victory-read-cache` in your local app data (the system disk): the world comes about 80 s sooner, and later runs stream less from a slow or USB disk. `game` puts it in the game's folder (only useful if that disk is fast), `<folder>` where you want, `off` turns it off. `VICTORY_READ_CACHE_GB` bounds it (32 GB by default) |
 | `-Safe` | Without the newest, faster ways: try it first when something is wrong |
 | `-RayTracing` | The title's ray-traced indirect light: lit interiors, about a third slower |
 | `-More @{...}` | Any other `VICTORY_...` setting |
