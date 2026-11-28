@@ -1559,10 +1559,18 @@ mod tests {
                 decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
             }
             let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+            let mut got = vec![0u8; records.concat().len()];
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                let mut next = std::hint::black_box(&src).iter().copied();
+                lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
+            }
+            let lanes_secs = started.elapsed().as_secs_f64() / f64::from(runs);
             println!(
-                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block, of them {:.1} in the lanes",
                 (blocks * block) as f64 / secs / 1e6,
-                secs * 1e9 / blocks as f64
+                secs * 1e9 / blocks as f64,
+                lanes_secs * 1e9 / blocks as f64
             );
         }
     }
