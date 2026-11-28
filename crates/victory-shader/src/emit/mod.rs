@@ -593,6 +593,25 @@ pub fn emit(
                 }
             }
         }
+        // Last of all, where nothing above gave waves of 32: the wave-wide branches form even
+        // unasked. The host refuses a program that keeps 64-lane waves and its dispatches are
+        // dropped (the water's transmission and volumetrics, the opaque light tiles: water
+        // drawn white, faces with white sunlit patches). With the seven programs of the first
+        // mission it brings in (2026-11-28) the water and the faces' light come right, but the
+        // eyes in cutscenes glow; the tile classifier 2cc4c197ee29e291 does that (skipping it
+        // with `VICTORY_SKIP_PIPELINES` leaves faces dark and speckled instead).
+        // `VICTORY_WAVE_WIDE_LAST=0` refuses them as before.
+        let last_on = std::env::var_os("VICTORY_WAVE_WIDE_LAST").is_none_or(|v| v != "0");
+        if !wide_on && last_on {
+            let bases = [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why);
+                report("wave-wide branches, last", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -649,6 +668,14 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // Several console waves: the branches taken by the whole group together
+        // (`lower::with_group_wide`; `VICTORY_WAVE_WIDE_GROUP=0` refuses them as before).
+        crate::native::StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() % 64 == 0
+                && std::env::var_os("VICTORY_WAVE_WIDE_GROUP").is_none_or(|v| v != "0") =>
+        {
+            return lower::with_group_wide(|| widen_as(c, native, p, why));
+        }
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -657,6 +684,16 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    widen_as(c, native, p, why)
+}
+
+/// [`widen`] once the group is known to allow it.
+fn widen_as(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;

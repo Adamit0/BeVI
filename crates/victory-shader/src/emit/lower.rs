@@ -346,6 +346,9 @@ struct Lower<'a> {
     /// With `local`: every mask read and lane read is taken per host wave
     /// ([`with_local_waves_any`]).
     local_any: bool,
+    /// With `exchange` in a group of several console waves: the host waves of the whole group
+    /// that exchange a wave-wide branch's answer ([`with_group_wide`]), else 0.
+    group_waves: u32,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
@@ -490,11 +493,14 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // blocks reachable from the lane branch that do not post-dominate it – and the branch's
+        // own block where a loop leads back to it: a lane that left the loop at the branch does
+        // not run it again (it post-dominates itself, but only the lanes still in the loop
+        // come back to it; barriers there met the other host wave a different number of times)
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
@@ -1043,6 +1049,23 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_group_wide`].
+    static GROUP_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the branches a console wave takes together ([`Structured::wide`]) taken by
+/// the whole thread group together, for groups of several console waves: the group goes in
+/// if some lane of any of its waves does, and the lanes that would not are kept out by their
+/// guards as in a one-wave group. A group barrier inside such a branch then meets every
+/// thread of the group (a console wave's two host waves cannot meet on their own).
+/// shortcut: a console wave none of whose lanes goes in runs the branch's whole-wave code
+/// (reductions over every lane, scalar work) with every lane guarded off; its writes are
+/// guarded, so only what that code computes is wasted.
+pub(super) fn with_group_wide<R>(f: impl FnOnce() -> R) -> R {
+    let was = GROUP_WIDE.replace(true);
+    let r = f();
+    GROUP_WIDE.set(was);
+    r
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -1449,6 +1472,21 @@ impl<'a> Lower<'a> {
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
                     if let Some(all) = all_lane_blocks(x.st) {
+                        if std::env::var_os("VICTORY_WAVE_BLOCKS").is_some() {
+                            for (b, e) in x.st.exits.iter().enumerate() {
+                                let at = p.blocks[b].offset;
+                                let kind = match *e {
+                                    LaneExit::Branch { when, taken, not_taken } => {
+                                        let uni = x.st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
+                                        format!("branch {taken}/{not_taken} wide={} uniform={uni}", x.st.wide.contains(&b))
+                                    }
+                                    LaneExit::Jump(t) => format!("jump {t}"),
+                                    LaneExit::End => "end".into(),
+                                    LaneExit::Indirect => "indirect".into(),
+                                };
+                                eprintln!("WAVE64-BLOCK {b} at {at:#x} all={} {kind}", all[b]);
+                            }
+                        }
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().all(|inst| {
                                 !lds(inst) || all.get(b).copied().unwrap_or(false)
@@ -1607,6 +1645,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let group_waves = match (&exchange, s.threads) {
+            (Some(_), Some(t)) if GROUP_WIDE.get() && t.iter().product::<u32>() > 64 => t.iter().product::<u32>().div_ceil(32),
+            _ => 0,
+        };
         Lower {
             s,
             x,
@@ -1677,6 +1719,7 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
+            group_waves,
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
@@ -4177,6 +4220,32 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
+    /// [`with_group_wide`]: each host wave of the group gives `mine` (the same in all its
+    /// lanes) in its exchange dword; every thread gets them ORed together.
+    fn exchange_group(&mut self, at: usize, mine: V) -> V {
+        let slot = self.exchange.as_ref().map_or(0, |e| e.0);
+        // this host wave's dword: its console wave's pair, then its half
+        let thread = self.console_thread();
+        let five = self.s.m.i32(5);
+        let wave = self.s.m.bin(at, Bin::LShr, thread, five);
+        let base = self.s.m.i32(slot);
+        let index = self.s.m.bin(at, Bin::Add, base, wave);
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(at, lds, index);
+        self.s.m.store(at, ptr, mine);
+        self.group_sync(at);
+        let mut all = self.s.m.i32(0);
+        for k in 0..self.group_waves {
+            let i = self.s.m.i32(slot + k);
+            let p = self.s.m.element(at, lds, i);
+            let v = self.s.m.load(at, p);
+            all = self.s.m.bin(at, Bin::Or, all, v);
+        }
+        // the dwords are written again only after every thread read them
+        self.group_sync(at);
+        all
+    }
+
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
     /// block): a group of several console waves has a pair for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
@@ -4272,9 +4341,13 @@ impl<'a> Lower<'a> {
         let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
         let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(c, some);
+        let both = if self.group_waves > 0 {
+            self.exchange_group(c, some)
+        } else {
+            let (lo, hi) = self.exchange_halves(c, some);
+            self.s.m.bin(self.cur, Bin::Or, lo, hi)
+        };
         let c = self.cur;
-        let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
     }

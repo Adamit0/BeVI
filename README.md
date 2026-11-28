@@ -29,6 +29,13 @@ What is known to be wrong:
 - Rooms with little direct light are too dark without `-RayTracing`.
 - Memory: the world takes 26-28 GB of the PC's memory; with 32 GB little is left
   and the title waits on the disk more (textures late, loading mid-scene).
+- Eyes glow in cutscenes. It comes from one of the compute programs written for
+  the console's 64-lane waves (the tile classifier `2cc4c197ee29e291`), which
+  now run on GeForce cards (32 lanes) as two halves. Without them
+  (`VICTORY_WAVE_WIDE_LAST=0`) the water is drawn white and faces get white
+  patches, which is worse. `VICTORY_WAVE_BLOCKS=1` with `victory translate`
+  shows how each one is split.
+- Some faces in cutscenes (the woman with sunglasses) look speckled.
 - Two of the console's ways to make pipelines from compiled programs (device
   methods 0x1c8 and 0x218) are not done; the title draws without them by
   another way. 0x218 can be tried with `VICTORY_NATIVE_COMPUTE=1`, but the
@@ -90,6 +97,11 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **No stall every few seconds**: the memory figures and the log lines are put
   together and written by threads of their own, not by the thread that shows
   frames (it lost 34-57 ms there every 5 s).
+- **64-lane compute programs on 32-lane cards**: the console runs compute in
+  waves of 64, GeForce cards in waves of 32. Programs that need the whole wave
+  (ballots, first-lane reads, shared memory between lanes) are split in two
+  halves that meet at group barriers, including groups of several waves; seven
+  programs of the first mission that were dropped now run (water, lit faces).
 - **Frame record and replay** with per-pass times ([docs/replay.md](docs/replay.md)).
 
 ## Credits
