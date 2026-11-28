@@ -218,6 +218,10 @@ in that order of size:
   neighbours without it, and more frames each. A round now serves every submission that
   asked before it began, instead of one round each.
 
+### A longer rest of opened guard blocks (VICTORY_GUARD_REST_LONG, rejected; run av156rest, 2026-11-29)
+
+An opened block of title memory rests 3 ms before it is made read-only again. Resting it 40 ms, about a frame, cut the protection changes in some phases (168 blocks made read-only per frame instead of 250-375, 5.5 ms waiting for the guards instead of 15-16), but not in others (406 vs 375), and the frames were no shorter: medians 66.8 and 65.0 ms against 60-64 for their neighbours in the steady world. A resting block counts as written at each asking, so it is copied again each frame, and that eats what the fewer faults give back. The switch is gone.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
