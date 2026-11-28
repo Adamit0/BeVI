@@ -317,9 +317,15 @@ fn on_card() -> bool {
 
 #[cfg(windows)]
 impl SyncedHeaps {
-    /// Done, or left to `queue`: what comes on it from now on waits for the
+    /// Done, or left to the card: `wait` puts a wait for the fence's value
+    /// on the queue (or has it put there, ahead of the lists: the host's
+    /// sending thread), and what comes on it from then on waits for the
     /// round ([`on_card`]). Back if the caller is to wait.
-    pub(crate) fn on_card(mut self, queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> Option<SyncedHeaps> {
+    pub(crate) fn on_card(
+        mut self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        wait: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64) -> bool,
+    ) -> Option<SyncedHeaps> {
         let mine = self.0?;
         if !on_card() {
             return Some(self);
@@ -334,17 +340,14 @@ impl SyncedHeaps {
         let fence = match HEAP_FENCE.get() {
             Some(fence) => fence,
             None => {
-                // SAFETY: plain calls on the host's own queue and device.
+                // SAFETY: a plain call on the host's own device.
                 let made = unsafe {
-                    let mut device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
-                    queue.GetDevice(&mut device).ok().and(device).and_then(|device| {
-                        device
-                            .CreateFence::<windows::Win32::Graphics::Direct3D12::ID3D12Fence>(
-                                rounds.1,
-                                windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
-                            )
-                            .ok()
-                    })
+                    device
+                        .CreateFence::<windows::Win32::Graphics::Direct3D12::ID3D12Fence>(
+                            rounds.1,
+                            windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
+                        )
+                        .ok()
                 };
                 let Some(made) = made else {
                     return Some(self);
@@ -354,14 +357,20 @@ impl SyncedHeaps {
             }
         };
         drop(rounds);
-        // SAFETY: the host's queue and a fence of ours.
-        if unsafe { queue.Wait(&fence.0, mine) }.is_err() {
+        if !wait(&fence.0, mine) {
             return Some(self);
         }
         ON_CARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.0 = None;
         None
     }
+}
+
+/// Returns when the round of heap records numbered `mine` is done (a wait
+/// left to the card that the queue refused).
+#[cfg(windows)]
+pub(crate) fn wait_round(mine: u64) {
+    drop(SyncedHeaps(Some(mine)));
 }
 
 #[cfg(windows)]

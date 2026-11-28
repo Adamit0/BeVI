@@ -222,6 +222,33 @@ in that order of size:
 
 An opened block of title memory rests 3 ms before it is made read-only again. Resting it 40 ms, about a frame, cut the protection changes in some phases (168 blocks made read-only per frame instead of 250-375, 5.5 ms waiting for the guards instead of 15-16), but not in others (406 vs 375), and the frames were no shorter: medians 66.8 and 65.0 ms against 60-64 for their neighbours in the steady world. A resting block counts as written at each asking, so it is copied again each frame, and that eats what the fewer faults give back. The switch is gone.
 
+### Submissions sent ahead put on the queue by a thread of their own (VICTORY_SEND_THREAD, off; runs av157tl and av158st, 2026-11-29)
+
+A timeline of the world (av157tl, two captures of four frames) had the submitting
+thread running 45 ms of a 46 ms frame, while the card ran 19 ms and stood idle 27. The
+calls of the submission that need nothing the thread does next now go to a thread of
+their own, in the order given (`host/sender.rs`). These are the list that brings copies
+in the card's memory up to date, the card's wait for the heaps' records, the
+`ExecuteCommandLists` calls and the fence's signal. What the submission takes out of
+title memory and the copies' CPU sides is still taken on the submitting thread, in
+order. Everything else that uses the drawing queue first waits until that thread has
+done what it was given: a submission that is waited for, the fence's other signals, a
+fetch on that queue, the tiles' mapping calls, the present.
+
+In the A/B (av158st, 6 s phases) the submitting thread lost what was moved. Copies in
+the card's memory went from 8.3 to 6.1 ms a frame and sending the lists from 2.0 to
+0.3. The new thread worked 6.6-7.7 ms a frame, and other threads waited 0.2-0.8 ms for
+it. The frames did not get shorter: steady world medians were 49.8-56.5 ms with it and
+46.8-58.4 without. In both, the submitting thread stood 7-30 ms a frame between its
+submissions, waiting for the title's. At 1080p in this scene the wall is before it:
+
+- The title's recording threads. In av157tl, 385 `ExecuteIndirect` calls a frame took
+  50 µs or more, 56 ms of list-thread time. 100 other calls took 37 ms.
+- Threads waiting for a core: 6 ms of the chain each frame.
+
+It stays off by default, since it costs another 7 ms of a core a frame. It is worth
+trying again once the submitting thread is the wall again.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -232,9 +259,9 @@ An opened block of title memory rests 3 ms before it is made read-only again. Re
    Locks by region of the address space, or the protection changes taken out of the lock,
    would let these go side by side.
 
-1. The preparing thread: split what one submission does over two threads in a row; ask
-   for the next submission while this one is sent; view the card's own buffers where fills
-   copy them now.
+1. The title's recording threads at 1080p: long list calls, most of them
+   `ExecuteIndirect` (about 150 µs each, the refreshes and binding before it). Then the
+   preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
 2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2; not measured here yet), and the passes that run for nothing
    without rays.
