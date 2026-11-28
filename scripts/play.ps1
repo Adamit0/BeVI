@@ -10,6 +10,8 @@
 #               1920x1080 and scaled up by its own temporal pass (DexNom's patch, the one
 #               retail build): the card worked 40-45 ms a frame instead of 53. Undone with
 #               -More @{VICTORY_RENDER_1080P='0'}; VICTORY_NATIVE_1440P='1' draws the scene at 1440p
+# -RenderHeight 900 or 720: the scene drawn at 1600x900 or 1280x720 instead (output still 1440p):
+#               at 720p the card worked 27 ms a frame instead of 56 (2026-11-28), a softer picture
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -25,6 +27,7 @@ param(
     [switch]$Safe,
     [switch]$Nvidia,
     [switch]$Render1080p,
+    [ValidateSet(0, 720, 900, 1080)][int]$RenderHeight = 0,
     [switch]$RayTracing,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
@@ -49,6 +52,7 @@ if (-not $Safe) {
     $settings.VICTORY_UPLOAD_AHEAD = if ($Nvidia) { '0' } else { '1' }
 }
 if ($Render1080p -or $Nvidia) { $settings.VICTORY_RENDER_1080P = '1' }
+if ($RenderHeight) { $settings.VICTORY_RENDER_HEIGHT = "$RenderHeight" }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($ReadCache) {
     $settings.VICTORY_READ_CACHE = switch ($ReadCache) {

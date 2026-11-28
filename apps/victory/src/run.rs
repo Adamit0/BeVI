@@ -69,19 +69,28 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    // A 1440p output (DexNom's native_1440p.rs), drawn at 1440p or 1080p.
-    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let image = if render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") {
+    // A 1440p output (DexNom's native_1440p.rs), drawn at 1440p, or smaller
+    // and scaled up: `VICTORY_RENDER_1080P=1`, or `VICTORY_RENDER_HEIGHT` 1080,
+    // 900 or 720 (which wins).
+    let render_height = match std::env::var("VICTORY_RENDER_HEIGHT").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(h @ (720 | 900 | 1080)) => Some(h),
+        Some(h) => anyhow::bail!("VICTORY_RENDER_HEIGHT={h}: 720, 900 or 1080"),
+        None => (std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1")).then_some(1080),
+    };
+    let image = if render_height.is_some() || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") {
         anyhow::ensure!(matches!(console, Console::SeriesX), "a 1440p output needs the Series X mode");
-        native_1440p::prepare(&mut prepared, render_1080p)?;
+        native_1440p::prepare(&mut prepared, render_height)?;
         // SAFETY: nothing else runs yet; the title has not asked for its
         // display modes and the card is not set up.
         unsafe {
             std::env::set_var("VICTORY_DISPLAY_MODE", "2560x1440");
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        let cache = if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" };
-        victory_loader::load(&prepared, &cfg.cache_subdir(cache)?)?
+        let cache = match render_height {
+            Some(h) => format!("images/{h}p-to-1440p-sdr"),
+            None => "images/native-1440p-sdr".to_string(),
+        };
+        victory_loader::load(&prepared, &cfg.cache_subdir(&cache)?)?
     } else {
         victory_loader::load(&prepared, &images)?
     };
