@@ -12,7 +12,7 @@
 #               -More @{VICTORY_RENDER_1080P='0'}; VICTORY_NATIVE_1440P='1' draws the scene at 1440p
 # -RenderHeight 900 or 720: the scene drawn at 1600x900 or 1280x720 instead (output still 1440p):
 #               at 720p the card worked 27 ms a frame instead of 56 (2026-11-28), a softer picture
-# -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -RayTracing   the title's own ray-traced indirect light: lit interiors, less than half the speed
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Victory      the path of a victory.exe built elsewhere (cargo --target-dir)

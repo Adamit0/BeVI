@@ -170,6 +170,25 @@ in that order of size:
   upload" came 14 times in a run against 33-111. What broke the picture on 2026-11-26 is
   gone with the fixes since; `-Nvidia` sends textures ahead now.
 
+- Pages the title maps again where they are already shown (`VICTORY_MAP_SAME`, run
+  av146same, 2026-11-28): 56 of 202,868 mapped pages were already in place, so skipping
+  them saves nothing. The title remaps different pages each time. Code removed.
+- Two frames in flight at 1080p (`VICTORY_AB=10,VICTORY_SUBMIT_FRAMES`, run av149sf,
+  2026-11-28). It was rejected at 720p, where the submitting thread was busy all the
+  time. At 1080p it is idle about a third of the frame. Over the world's phases the
+  mean was 81.6 against 88.6 ms, the median of medians 74.8 against 68.6, and long
+  frames 15.1 against 17.1 s. That is within the noise of one run, so it is not taken.
+- Where the card's time goes at 1080p (`VICTORY_GPU_TIMING=1` with
+  `VICTORY_D3D12_DRED=1`, run av148gt). The timed commands add up to 28-54 ms a frame,
+  spread over 1,250-1,400 kinds: indirect draws 15-30 ms in 3,000-5,000 commands,
+  dispatches 11-17 ms, alias copies 2 ms. The heaviest single program takes 3 ms a frame
+  (an indirect mesh draw, 45 a frame). There is no one shader whose translation would pay
+  off. In a normal run the card is idle 30-50 ms a frame "behind us", while the
+  submitting thread prepares. Its 75 ms of work a frame (av146same, 113 ms frames) is
+  steps 38 (refreshes 23 over 6,500 copies, copies in the card's memory 9.5, copies and
+  fills 6), the write watch 8, descriptor records 6, the bytes under shader writes 4,
+  planning 4 and sending 2.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
