@@ -189,6 +189,17 @@ in that order of size:
   fills 6), the write watch 8, descriptor records 6, the bytes under shader writes 4,
   planning 4 and sending 2.
 
+- Title write faults that open their block without the guards' lock (`VICTORY_FAULT_FREE`,
+  runs av150wait-av152ff, 2026-11-28). The holds line now also gives the waits at each
+  place the lock is taken. It showed the title's own fault handler waiting 85 times a
+  frame, 33 ms of its threads' time, though the lock is held about 8 ms a frame all told.
+  The fault made the block writable at once and left a note, and the next holder of the
+  lock put its sets right. Those waits went away, but the waits moved to the refreshing
+  threads' look at a range (`guard()`). Frames went neither way: better by a few percent
+  in the pairs of phases of the first run, worse by 6-13% in those of the second. What
+  serializes is `VirtualProtect` itself (one address space, about 1,000 protection
+  changes a frame), not our lock. Code removed. Only fewer protection changes would help.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the

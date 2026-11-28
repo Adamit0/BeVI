@@ -1432,7 +1432,17 @@ fn guards() -> Held {
     let at = std::panic::Location::caller().line();
     let g = match GUARDS.try_lock() {
         Ok(g) => g,
-        Err(_) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(_) => {
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
+            let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+            #[cfg(feature = "diagnostics")]
+            if let Some(slot) = hold_slot(at) {
+                slot[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                slot[6].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            g
+        }
     };
     Held {
         g,
@@ -1471,54 +1481,69 @@ impl Drop for Held {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         let ns = self.since.elapsed().as_nanos() as u64;
-        let at = u64::from(self.at);
-        for slot in &HOLDS {
-            let line = slot[0].load(Relaxed);
-            let mine = line == at
-                || line == 0
-                    && match slot[0].compare_exchange(0, at, Relaxed, Relaxed) {
-                        Ok(_) => true,
-                        Err(now) => now == at,
-                    };
-            if mine {
-                slot[1].fetch_add(1, Relaxed);
-                slot[2].fetch_add(ns, Relaxed);
-                slot[3].fetch_max(ns, Relaxed);
-                if ns >= 100_000 {
-                    slot[4].fetch_add(ns, Relaxed);
-                }
-                return;
+        if let Some(slot) = hold_slot(self.at) {
+            slot[1].fetch_add(1, Relaxed);
+            slot[2].fetch_add(ns, Relaxed);
+            slot[3].fetch_max(ns, Relaxed);
+            if ns >= 100_000 {
+                slot[4].fetch_add(ns, Relaxed);
             }
         }
     }
 }
 
+/// The [`HOLDS`] slot of this file's line `at`, taken if new.
+#[cfg(feature = "diagnostics")]
+fn hold_slot(at: u32) -> Option<&'static [std::sync::atomic::AtomicU64; 7]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = u64::from(at);
+    HOLDS.iter().find(|slot| {
+        let line = slot[0].load(Relaxed);
+        line == at
+            || line == 0
+                && match slot[0].compare_exchange(0, at, Relaxed, Relaxed) {
+                    Ok(_) => true,
+                    Err(now) => now == at,
+                }
+    })
+}
+
 /// Where the guards' lock was taken (this file's line), how often and for
 /// how many nanoseconds it was held there, the longest hold, and the
-/// nanoseconds of holds of 100 µs and more; since the last log line.
+/// nanoseconds of holds of 100 µs and more, then how often it was waited
+/// for there and the nanoseconds of those waits; since the last log line.
 #[cfg(feature = "diagnostics")]
-static HOLDS: [[std::sync::atomic::AtomicU64; 5]; 48] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 48];
+static HOLDS: [[std::sync::atomic::AtomicU64; 7]; 48] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 7] }; 48];
 
 /// [`HOLDS`], the longest first, taken, for the log: per frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn lock_holds(frames: f64) -> String {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut all: Vec<[u64; 5]> = HOLDS
+    let mut all: Vec<[u64; 7]> = HOLDS
         .iter()
-        .map(|slot| [slot[0].load(Relaxed), slot[1].swap(0, Relaxed), slot[2].swap(0, Relaxed), slot[3].swap(0, Relaxed), slot[4].swap(0, Relaxed)])
+        .map(|slot| {
+            let mut h = [0; 7];
+            h[0] = slot[0].load(Relaxed);
+            for i in 1..7 {
+                h[i] = slot[i].swap(0, Relaxed);
+            }
+            h
+        })
         .filter(|h| h[0] != 0 && h[1] != 0)
         .collect();
-    all.sort_by_key(|h| std::cmp::Reverse(h[2]));
+    all.sort_by_key(|h| std::cmp::Reverse(h[2] + h[6]));
     all.iter()
-        .take(8)
-        .map(|[line, n, ns, most, long]| {
+        .take(10)
+        .map(|[line, n, ns, most, long, waits, waited]| {
             format!(
-                "watch.rs:{line} {:.0} {:.2} ms (longest {:.2} ms, {:.2} ms in holds of 0.1 ms and more)",
+                "watch.rs:{line} {:.0} {:.2} ms (longest {:.2} ms, {:.2} ms in holds of 0.1 ms and more; waited for {:.0} times, {:.2} ms)",
                 *n as f64 / frames,
                 *ns as f64 / 1e6 / frames,
                 *most as f64 / 1e6,
-                *long as f64 / 1e6 / frames
+                *long as f64 / 1e6 / frames,
+                *waits as f64 / frames,
+                *waited as f64 / 1e6 / frames
             )
         })
         .collect::<Vec<_>>()
