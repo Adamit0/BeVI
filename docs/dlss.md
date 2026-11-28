@@ -138,6 +138,11 @@ place of the title's FidelityFX` (render and output sizes, DLSS mode, optimal
 size, formats; again when they change). Every second: `DLSS per frame: …
 upscalings by DLSS, … failed, … left to the title's FidelityFX` and `DLSS Frame
 Generation: … presents with it on, … off, … frames shown by it (status …)`.
+While Streamline warns that the card's memory is past its budget (`warning:
+out of VRAM`, 39), the first line ends with `… of them with the card's memory
+past its budget`: those upscalings are recorded all the same.
+`DLSS: Streamline recorded an upscaling with the card's memory past its budget`
+says so once; a smaller DLSS mode leaves the card room.
 `FidelityFX: the title's own upscaling runs: <why>` names each reason once.
 
 ## Limits
