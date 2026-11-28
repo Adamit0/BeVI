@@ -1251,6 +1251,32 @@ impl<'a> Tracer<'a> {
         only
     }
 
+    /// The edge into the join `block` that comes through the body of an `s_cbranch_execz`
+    /// which skips straight to `block`: the console builds a descriptor in that body (the
+    /// title's `CS_AlphTransmissionPrefilterMip` builds its sampler there) and reads it after
+    /// the join with every lane. The console takes the skip only when no lane of the wave is
+    /// left for the body, and its scalar code runs for the whole wave otherwise, so the
+    /// descriptor every wave with such a lane reads is the body's; one that skipped reads
+    /// what the registers held before, which is no descriptor. (Per lane, the lanes that
+    /// would skip take the skip edge, which is not how the console's scalars go.)
+    fn past_skip(&self, block: usize) -> Option<usize> {
+        let preds = &self.p.blocks[block].preds;
+        let [a, b] = preds[..] else { return None };
+        let through = |skip: usize, body: usize| {
+            self.p.blocks[skip].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+                && matches!(self.p.blocks[skip].exit, Exit::Branch { taken, not_taken }
+                    if taken == block && not_taken == body)
+                && self.p.blocks[body].preds[..] == [skip]
+        };
+        if through(a, b) {
+            Some(1)
+        } else if through(b, a) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
     /// Whether lowering can make a handle for `source` in any block: its
     /// heap index comes from root parameters and constants alone (a table
     /// offset the code computes exists only where the load is).
@@ -1342,7 +1368,10 @@ impl<'a> Tracer<'a> {
             // registers hold on that one (a wave that took another edge
             // has no lane left that reads it), if that can be named where
             // it is read.
-            Err(e) => match self.only_edge(block, known) {
+            Err(e) => match self
+                .only_edge(block, known)
+                .or_else(|| self.past_skip(block))
+            {
                 Some(j) => match self.classify(&edge(j), joins, known) {
                     Ok(source) if self.anywhere(&source) => Ok(source),
                     _ => Err(e),
@@ -2978,6 +3007,43 @@ pub(crate) mod tests {
         assert_eq!(value(2, 1), Term::Const(0));
     }
 
+
+    /// A sampler built in the body of an `s_cbranch_execz` and read after the join by
+    /// every lane (the title's `CS_AlphTransmissionPrefilterMip`): the body's constant.
+    #[test]
+    fn a_sampler_built_past_an_exec_skip_is_the_bodys() {
+        let code: Vec<u8> = [
+            0xBE8C_0309, // s_mov_b32 s12, s9
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0106,
+            0xFA00_0000, // s_load_dwordx8 s[4:11], s[12:13], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7C04_1E80, // v_cmp_eq_f32 vcc, 0, v15
+            0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+            0xBF88_0005, // s_cbranch_execz past the body
+            0xB000_0092, // s_movk_i32 s0, 0x92
+            0xBE81_03FF,
+            0x00C0_0000, // s_mov_b32 s1, 0x00c00000
+            0xBE82_0BA8, // s_brev_b32 s2, 40
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+            0xF090_010A,
+            0x0001_0F07,
+            0x0000_1608, // image_sample_l v15, [v7,v8,v22], s[4:11], s[0:3]
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let r = track(&p, &[param(Table, 9, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap();
+        assert!(
+            r.descriptors.iter().any(|d| matches!(&d.source,
+                Source::Constant(w) if w[..] == [0x92, 0x00C0_0000, 0x1400_0000, 0])),
+            "{:?}",
+            r.descriptors.iter().map(|d| &d.source).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn a_selection_that_mixes_two_descriptors_fails() {

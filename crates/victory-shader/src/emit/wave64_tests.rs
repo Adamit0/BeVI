@@ -736,3 +736,26 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         }
     }
 }
+
+/// `VICTORY_ONE_SHADER=<container>`: translates it for a host of 32-lane waves and tells what
+/// came out (with `VICTORY_WAVE_WHY=1`, why a program keeps 64-lane waves).
+#[test]
+#[ignore]
+fn one_shader_on_32_lane_waves() {
+    let Some(path) = std::env::var_os("VICTORY_ONE_SHADER") else {
+        return;
+    };
+    let bytes = std::fs::read(path).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let out = super::translate(&bytes);
+    lower::TEST_HOST_WAVE.set(was);
+    match out {
+        Ok(h) => {
+            eprintln!("translated: {} bytes of DXIL", h.dxil.len());
+            if let Some(out) = std::env::var_os("VICTORY_ONE_SHADER_OUT") {
+                std::fs::write(out, &h.dxil).expect("written");
+            }
+        }
+        Err(e) => eprintln!("refused: {e}"),
+    }
+}

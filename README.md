@@ -104,8 +104,11 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **64-lane compute programs on 32-lane cards**: the console runs compute in
   waves of 64, GeForce cards in waves of 32. Programs that need the whole wave
   (ballots, first-lane reads, shared memory between lanes) are split in two
-  halves that meet at group barriers, including groups of several waves; seven
-  programs of the first mission that were dropped now run (water, lit faces).
+  halves that meet at group barriers, including groups of several waves; all
+  eight such programs of the first mission now run (water, lit faces, and since
+  2026-11-28 the mip chain of see-through surfaces, `2da4beb386509b77`, whose
+  sampler is built past a branch that skips when no lane is left). Only the
+  ray-tracing structure builder is still dropped, on purpose.
 - **Frame record and replay** with per-pass times ([docs/replay.md](docs/replay.md)).
 
 ## Credits

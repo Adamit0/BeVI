@@ -63,6 +63,13 @@ in that order of size:
   neighbours with wave reads; on AMD helper lanes take no part in them.
 - **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
   normalized buffer codes were one step off.
+- **See-through surfaces' mip chain dropped on GeForce cards** (`2da4beb386509b77`, the
+  last 64-lane program of the first mission without a host pipeline, 2026-11-28): the
+  console builds its sampler after an `s_cbranch_execz` and samples after the join with
+  every lane. Per lane the lanes that skip came by the other edge, so the sampler was
+  "neither loaded nor built" and every 32-lane form was refused; the driver then refused
+  the 64-lane one. The console's scalars go with the wave, which skips only when no lane
+  is left: the body's sampler is the one read. It now translates for 32-lane waves.
 - **Every ray missed**: the dispatch flag that says counts are threads, not groups.
 
 ## Measured and not worth it

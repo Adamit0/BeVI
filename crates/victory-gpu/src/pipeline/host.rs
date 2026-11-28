@@ -627,6 +627,16 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
+                    // VICTORY_DUMP_REFUSED=<folder> (diagnostics): the
+                    // shader's DXIL and the root signature, to make the
+                    // pipeline again away from the title.
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(dir) = std::env::var_os("VICTORY_DUMP_REFUSED") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let at = format!("{shaders:?}").chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+                        let _ = std::fs::write(dir.join(format!("{at}.dxil")), code_bytes(&code(0)));
+                        let _ = std::fs::write(dir.join(format!("{at}.root")), &root_blob);
+                    }
                     return None;
                 }
             };
