@@ -76,3 +76,4 @@
 *.swp
 Thumbs.db
 .DS_Store
+!apps/victory/assets/bevi-intro.mp3
