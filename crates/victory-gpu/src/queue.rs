@@ -1078,7 +1078,7 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1098,8 +1098,17 @@ extern "system" fn copy_page_mappings(
     });
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    let later = later::on() && behind::on() && !this.is_null();
+    if !later {
+        // Those given to our thread before go first.
+        later::wait_all();
+    }
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
     let mut map = |to: u64, from: u64, len: u64| match many {
+        _ if later => {
+            gathered.push((to, from, len));
+            true
+        }
         Some(_) => {
             gathered.push((to, from, len));
             true
@@ -1127,14 +1136,154 @@ extern "system" fn copy_page_mappings(
             at += len;
         }
     }
+    if later {
+        if !ok {
+            failed(pool);
+        }
+        let number = later::give(gathered, map_with(many, crate::resource::page_mapper()), pool);
+        behind::mapped(this, number);
+        return S_OK;
+    }
     if let Some(many) = many {
         ok &= many(&gathered);
     }
     if !ok {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        failed(pool);
     }
     S_OK
+}
+
+fn failed(pool: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+}
+
+/// Does the ranges `(to, from, len)` of a copy of page mappings.
+type Mapping = Box<dyn Fn(&[(u64, u64, u64)]) -> bool + Send>;
+
+fn map_with(many: Option<crate::resource::ManyPageMapper>, one: Option<crate::resource::PageMapper>) -> Mapping {
+    match (many, one) {
+        (Some(many), _) => Box::new(move |all| many(all)),
+        (None, Some(one)) => Box::new(move |all| all.iter().all(|&(to, from, len)| one(to, from, len))),
+        (None, None) => Box::new(|_| false),
+    }
+}
+
+/// The title's page-mapping copies (`CopyPageMappingsBatchX`) made by a
+/// thread of ours, in the order the title asked for them, while its thread
+/// goes on (`VICTORY_MAP_LATER=1`; A/B: `VICTORY_AB=<s>,VICTORY_MAP_LATER`).
+///
+/// On the console a queue's copy of page mappings is the card's work, done
+/// in the queue's order: the title's call returns at once, and what it sees
+/// of the copy it sees after a fence behind it. Here the call took the
+/// title's thread 0.2 to 5 ms a page: unmapping and mapping a view stand in
+/// the kernel's queue behind our guards' protection changes (the profile of
+/// av98prof: a title thread 92% in those calls, 28 s of 55). Made later:
+/// - what the queue is given after the call waits for it in the line
+///   ([`behind`]: signals, submissions), so nothing of the queue's is
+///   prepared or told done before the pages are where they go;
+/// - the title's own mapping calls wait for those given before
+///   ([`wait_all`], from `victory_hle`'s `xmem`), so all of the title's
+///   mappings are made in the order it asked for them.
+pub(crate) mod later {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct State {
+        tasks: VecDeque<(u64, Vec<(u64, u64, u64)>, super::Mapping, u64)>,
+        /// The numbers given and done.
+        given: u64,
+        done: u64,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { tasks: VecDeque::new(), given: 0, done: 0 });
+    /// Something to do.
+    static WORK: Condvar = Condvar::new();
+    /// Something done.
+    static DONE: Condvar = Condvar::new();
+
+    fn lock() -> std::sync::MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn on() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_MAP_LATER") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_LATER").is_some_and(|v| v == "1"))
+    }
+
+    /// Hands `ranges` to our thread; their number.
+    pub(super) fn give(ranges: Vec<(u64, u64, u64)>, map: super::Mapping, pool: u64) -> u64 {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let made = std::thread::Builder::new().name("victory-page-mappings".into()).spawn(serve);
+            if made.is_err() {
+                tracing::warn!("no thread for the page-mapping copies");
+            }
+        });
+        let mut state = lock();
+        state.given += 1;
+        let number = state.given;
+        state.tasks.push_back((number, ranges, map, pool));
+        drop(state);
+        WORK.notify_one();
+        number
+    }
+
+    fn serve() {
+        loop {
+            let (number, ranges, map, pool) = {
+                let mut state = lock();
+                loop {
+                    if let Some(task) = state.tasks.pop_front() {
+                        break task;
+                    }
+                    state = WORK.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let ok = {
+                let _doing = crate::timeline::span("the title's CopyPageMappings, made by our thread");
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map(&ranges))).unwrap_or(false)
+            };
+            if !ok {
+                super::failed(pool);
+            }
+            let mut state = lock();
+            state.done = number;
+            drop(state);
+            DONE.notify_all();
+            super::behind::wake();
+        }
+    }
+
+    /// Whether the copy `number` is made.
+    pub(crate) fn done(number: u64) -> bool {
+        lock().done >= number
+    }
+
+    /// Waits until the copy `number` is made.
+    pub(crate) fn wait(number: u64) {
+        let mut state = lock();
+        while state.done < number {
+            state = DONE.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until every copy given is made.
+    pub fn wait_all() {
+        let mut state = lock();
+        if state.done >= state.given {
+            return;
+        }
+        let _waiting = crate::timeline::span("a mapping call waits for the page-mapping copies before it");
+        let given = state.given;
+        while state.done < given {
+            state = DONE.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

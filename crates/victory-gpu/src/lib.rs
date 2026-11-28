@@ -93,6 +93,12 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 
+/// Waits until the title's page-mapping copies given to our thread are made
+/// (`queue::later`): its own mapping calls come after them.
+pub fn wait_page_mappings() {
+    queue::later::wait_all();
+}
+
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -1483,6 +1483,10 @@ impl Drop for Held {
             if mine {
                 slot[1].fetch_add(1, Relaxed);
                 slot[2].fetch_add(ns, Relaxed);
+                slot[3].fetch_max(ns, Relaxed);
+                if ns >= 100_000 {
+                    slot[4].fetch_add(ns, Relaxed);
+                }
                 return;
             }
         }
@@ -1490,24 +1494,33 @@ impl Drop for Held {
 }
 
 /// Where the guards' lock was taken (this file's line), how often and for
-/// how many nanoseconds it was held there, since the last log line.
+/// how many nanoseconds it was held there, the longest hold, and the
+/// nanoseconds of holds of 100 µs and more; since the last log line.
 #[cfg(feature = "diagnostics")]
-static HOLDS: [[std::sync::atomic::AtomicU64; 3]; 48] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 48];
+static HOLDS: [[std::sync::atomic::AtomicU64; 5]; 48] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 48];
 
 /// [`HOLDS`], the longest first, taken, for the log: per frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn lock_holds(frames: f64) -> String {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut all: Vec<(u64, u64, u64)> = HOLDS
+    let mut all: Vec<[u64; 5]> = HOLDS
         .iter()
-        .map(|slot| (slot[0].load(Relaxed), slot[1].swap(0, Relaxed), slot[2].swap(0, Relaxed)))
-        .filter(|h| h.0 != 0 && h.1 != 0)
+        .map(|slot| [slot[0].load(Relaxed), slot[1].swap(0, Relaxed), slot[2].swap(0, Relaxed), slot[3].swap(0, Relaxed), slot[4].swap(0, Relaxed)])
+        .filter(|h| h[0] != 0 && h[1] != 0)
         .collect();
-    all.sort_by_key(|h| std::cmp::Reverse(h.2));
+    all.sort_by_key(|h| std::cmp::Reverse(h[2]));
     all.iter()
         .take(8)
-        .map(|(line, n, ns)| format!("watch.rs:{line} {:.0} {:.2} ms", *n as f64 / frames, *ns as f64 / 1e6 / frames))
+        .map(|[line, n, ns, most, long]| {
+            format!(
+                "watch.rs:{line} {:.0} {:.2} ms (longest {:.2} ms, {:.2} ms in holds of 0.1 ms and more)",
+                *n as f64 / frames,
+                *ns as f64 / 1e6 / frames,
+                *most as f64 / 1e6,
+                *long as f64 / 1e6 / frames
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }

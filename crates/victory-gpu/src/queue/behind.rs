@@ -393,6 +393,9 @@ enum Job {
     Signal(usize, u64),
     /// A frame is shown: the texture and the state its lists leave it in.
     Present(Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>, super::Shown),
+    /// The queue's page-mapping copy of that number, made by a thread of
+    /// ours ([`super::later`]): what the queue was given after it waits for it.
+    Mapped(u64),
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
@@ -404,6 +407,7 @@ enum Ask {
     Wait(usize, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
+    Mapped(u64),
 }
 
 impl Work for Job {
@@ -414,6 +418,7 @@ impl Work for Job {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            &Job::Mapped(number) => Some(Ask::Mapped(number)),
             _ => None,
         }
     }
@@ -447,6 +452,7 @@ impl Work for Job {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+            &Ask::Mapped(number) => super::later::done(number),
         }
     }
 
@@ -491,7 +497,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Mapped(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -536,6 +542,9 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            // Gone past at a present: what follows it is done after it all
+            // the same.
+            Job::Mapped(number) => super::later::wait(number),
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
@@ -806,6 +815,12 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
             crate::fence::set(fence as This, value);
         }
     });
+}
+
+/// Queue `this`'s page-mapping copy `number`, being made by a thread of ours:
+/// what the queue is given after it waits for it.
+pub(super) fn mapped(this: This, number: u64) {
+    LANE.push(this as usize, [Job::Mapped(number)]);
 }
 
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
