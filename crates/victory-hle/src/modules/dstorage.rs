@@ -149,7 +149,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let files = Files::new(file, Io::chosen());
+    let cache = super::read_cache::Cache::of(&file, &kept);
+    let files = Files { cache, ..Files::new(file, Io::chosen()) };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -310,6 +311,8 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    /// Where what is read is kept (`super::read_cache`).
+    cache: Option<std::sync::Arc<super::read_cache::Cache>>,
 }
 
 impl Files {
@@ -320,7 +323,7 @@ impl Files {
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, cache: None }
     }
 
     #[cfg(test)]
@@ -328,8 +331,27 @@ impl Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
     }
 
-    /// Reads at `offset`; as [`FileExt::seek_read`].
+    /// Reads at `offset`; as [`FileExt::seek_read`]. From the read cache
+    /// if it keeps all of it, and into it otherwise.
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let Some(cache) = &self.cache else {
+            return self.read_source(out, offset);
+        };
+        // Diagnostics: with and without the cache by turns, in one run.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if victory_gpu::switched("VICTORY_READ_CACHE_USE") == Some(false) {
+            return self.read_source(out, offset);
+        }
+        if cache.read(out, offset) {
+            return Ok(out.len());
+        }
+        let n = self.read_source(out, offset)?;
+        cache.keep(&out[..n], offset);
+        Ok(n)
+    }
+
+    /// Reads at `offset` from the file itself.
+    fn read_source(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
             Io::One | Io::Handles => 0,

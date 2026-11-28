@@ -16,6 +16,7 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
+mod read_cache;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;

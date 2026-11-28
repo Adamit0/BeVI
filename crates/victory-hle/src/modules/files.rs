@@ -63,6 +63,16 @@ pub fn mount(root: &Path) -> Option<char> {
     Some(letter.into())
 }
 
+/// The host folder the virtual drive `letter` shows, if one is mounted.
+pub(crate) fn root_of(letter: char) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let letter = letter.to_ascii_uppercase() as u16;
+    drives()
+        .iter()
+        .find(|(l, _)| *l == letter)
+        .map(|(_, root)| std::ffi::OsString::from_wide(root).into())
+}
+
 /// Gives the host folder `root` a drive letter the console fixes (titles
 /// open their package as `G:\..` and temporary files as `T:\..`). A host
 /// drive of that letter is hidden from the title.
