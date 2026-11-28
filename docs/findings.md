@@ -113,6 +113,14 @@ in that order of size:
 
 ## What is next
 
+0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
+   look at a range's blocks before a refresh (`watch.rs:1778`, 6-9 ms with the protection
+   changes inside) and by the title's own faults on guarded blocks (`:2713`, 450-600 a
+   frame, 5 ms). The refreshing threads spend about 40% of their busy time waiting for it,
+   the submitting thread 6%, and the title's threads stand behind it when they fault.
+   Locks by region of the address space, or the protection changes taken out of the lock,
+   would let these go side by side.
+
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
    copy them now.
