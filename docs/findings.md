@@ -78,6 +78,20 @@ in that order of size:
   is left to gain from shader code was guessed at under 1 ms.
 - An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
   costs some, so it is off and F3 shows it.
+- Joining a submission's parts on several threads (`VICTORY_JOIN_PARTS`, 3 or 8): frames
+  3-6 ms shorter in the median, but two to three times as long in frames of 150 ms and more
+  (11.4 s against 4.1 s in one run). The title's page-mapping copies then wait on the
+  address space's lock behind our page protections.
+- The title's page-mapping copies on a thread of ours (`VICTORY_MAP_LATER=1`): more long
+  frames. Making hash buffers without waiting for them to be resident, and syncing the
+  descriptor heap earlier: nothing.
+- Bounding the look for textures to let go to 4 ms and going on next time: no fewer long
+  frames; its longest look stayed at 33 ms.
+- Where long frames go (timelines of the world at 720p): the title's streaming requests
+  about 21 ms each, one copy's refresh 18, the texture look 13 (once 238 ms, while its
+  bookkeeping was paged out), page protections 8, threads woken but not yet running 13-15.
+  A/B phase lines now give the three longest frames and the time in frames of 150 ms and
+  more, since the median hides these.
 
 ## What is next
 
