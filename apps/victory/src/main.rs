@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod intro;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -153,6 +154,8 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Play the BeVI Build intro (logo and sound) and return.
+    Intro,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -230,6 +233,10 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::Intro => {
+            intro::play();
+            Ok(())
+        }
     }
 }
 

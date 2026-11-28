@@ -53,6 +53,8 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // The BeVI Build logo while the title starts (VICTORY_INTRO=0: not).
+        crate::intro::start();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
