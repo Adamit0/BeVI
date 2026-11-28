@@ -87,6 +87,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
   (`VICTORY_THIN`), and submissions are prepared by threads of ours and joined.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
+- **No stall every few seconds**: the memory figures and the log lines are put
+  together and written by threads of their own, not by the thread that shows
+  frames (it lost 34-57 ms there every 5 s).
 - **Frame record and replay** with per-pass times ([docs/replay.md](docs/replay.md)).
 
 ## Credits
