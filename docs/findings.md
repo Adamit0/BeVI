@@ -102,8 +102,14 @@ in that order of size:
 - Fewer streaming requests at once (6 of 20): the title then waits for its reads, much worse.
 - Streaming workers below normal priority (`VICTORY_DSTORAGE_LOW`, on): the title's threads,
   pinned to 14 of 20 processors, waited 23 ms a long frame to run once woken. 12% less time
-  in long frames, 6% shorter frames over two A/B runs. (The world's first A/B phase is
-  always the "off" one and holds the arrival's stall: leave it out when comparing.)
+  in long frames, 6% shorter frames over two A/B runs; within the noise, see below. (The
+  world's first A/B phase is always the "off" one and holds the arrival's stall: leave it
+  out when comparing.)
+- How noisy one A/B run is: with a switch that does nothing, its two halves gave frames of
+  85.6 and 76.0 ms and 12.5 and 6.5 s in long frames. Smaller differences prove nothing;
+  the durations of the spans and the parts of the preparing line say more.
+- Card copies of title buffers from 1 MiB instead of 64 KiB: frames of 130-139 ms, the
+  submitting thread waiting 57 ms for the card, which read the buffers over the bus.
 
 ## What is next
 
