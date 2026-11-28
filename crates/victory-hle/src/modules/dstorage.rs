@@ -371,7 +371,7 @@ impl Files {
 }
 
 /// A number for this thread: 0 for the first that asks, and so on.
-fn this_thread() -> usize {
+pub(super) fn this_thread() -> usize {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     thread_local! {
         static NUMBER: usize = NEXT.fetch_add(1, Ordering::Relaxed) as usize;
@@ -389,6 +389,22 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
     if handle == INVALID_HANDLE_VALUE {
         tracing::warn!(error = %std::io::Error::last_os_error(), flags, "dstorage: a file could not be opened again");
+        return None;
+    }
+    // SAFETY: a handle just opened, ours alone.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Another handle to `file` (which is open for writing too), for plain
+/// reads; `None` if the host gives none.
+pub(super) fn reopen_shared(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile};
+    // SAFETY: a file we hold open.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "read cache: a file could not be opened again");
         return None;
     }
     // SAFETY: a handle just opened, ours alone.

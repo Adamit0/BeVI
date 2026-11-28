@@ -105,6 +105,14 @@ fn folder() -> Option<&'static Path> {
 pub(crate) struct Cache {
     /// The kept bytes, at their source offsets.
     file: std::fs::File,
+    /// Handles to `file` for reading, one for each worker that reads, made
+    /// when it first does. Reads through one synchronous handle wait for
+    /// each other (the system holds the handle's lock for each), and the
+    /// workers read nearly everything from here: in run av114str a read
+    /// took 2.7 ms in the median while 20 workers streamed, at 80 MB/s.
+    /// The source files have such handles for the same reason
+    /// (`dstorage::Files`). `VICTORY_CACHE_HANDLES` (A/B) off: `file` alone.
+    readers: Box<[OnceLock<Option<std::fs::File>>]>,
     ranges: Mutex<Ranges>,
     /// The log of the ranges, appended to.
     log: Mutex<std::fs::File>,
@@ -186,7 +194,9 @@ impl Cache {
         }
         log.seek(std::io::SeekFrom::End(0))?;
         KEPT.fetch_add(kept, Relaxed);
-        Ok(Cache { file, ranges: Mutex::new(ranges), log: Mutex::new(log) })
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let readers = (0..workers).map(|_| OnceLock::new()).collect();
+        Ok(Cache { file, readers, ranges: Mutex::new(ranges), log: Mutex::new(log) })
     }
 
     /// Fills `out` from offset `at` if all of it is kept.
@@ -196,9 +206,10 @@ impl Cache {
             HITS[1].fetch_add(1, Relaxed);
             return false;
         }
+        let file = self.reader();
         let mut done = 0;
         while done < out.len() {
-            match self.file.seek_read(&mut out[done..], at + done as u64) {
+            match file.seek_read(&mut out[done..], at + done as u64) {
                 Ok(0) | Err(_) => return false,
                 Ok(n) => done += n,
             }
@@ -207,6 +218,16 @@ impl Cache {
         HITS[2].fetch_add(out.len() as u64, Relaxed);
         report();
         true
+    }
+
+    /// This thread's handle for reading ([`Cache::readers`]).
+    fn reader(&self) -> &std::fs::File {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if victory_gpu::switched("VICTORY_CACHE_HANDLES") == Some(false) {
+            return &self.file;
+        }
+        let n = super::dstorage::this_thread() % self.readers.len();
+        self.readers[n].get_or_init(|| super::dstorage::reopen_shared(&self.file)).as_ref().unwrap_or(&self.file)
     }
 
     /// Keeps `bytes`, read from offset `at` of the source.
