@@ -290,6 +290,43 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
+/// Whether `shaders` walk a ray-tracing structure
+/// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`).
+///
+/// While the builder is off ([`builder_runs`]) nothing builds the
+/// structures they walk: their rays read whatever lies in title memory,
+/// miss, and bring back the sky. On a smooth surface (eyes, glasses, a
+/// wet face) that is a glowing reflection (runs 131-133: with the four
+/// walkers of the first mission dropped, the cutscene eyes are right, and
+/// the frame keeps the screen-space and probe reflections). So they are
+/// dropped with the builder, and the card is spared their rays.
+#[cfg(windows)]
+fn walks_structures(shaders: &[Arc<Shader>]) -> bool {
+    use victory_shader::{Container, FourCC};
+    shaders.iter().any(|shader| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| victory_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| {
+                programs.iter().any(|n| {
+                    victory_shader::gfx10::decode(&n.code).is_ok_and(|code| {
+                        code.iter()
+                            .any(|i| matches!(i.name(), Some("image_bvh_intersect_ray" | "image_bvh64_intersect_ray")))
+                    })
+                })
+            })
+    })
+}
+
+/// Whether the title's pipeline `this` walks a ray-tracing structure that
+/// nothing builds: the builder is off ([`walks_structures`]).
+#[cfg(windows)]
+pub(crate) fn walks_unbuilt(this: This) -> bool {
+    !this.is_null() && pipeline(this).walker && !builder_runs()
+}
+
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -418,6 +455,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Walks a ray-tracing structure ([`walks_structures`]).
+    #[cfg(windows)]
+    walker: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -572,6 +612,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let walker = !builder && walks_structures(&shaders);
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,6 +627,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        walker,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -70,6 +70,15 @@ in that order of size:
   "neither loaded nor built" and every 32-lane form was refused; the driver then refused
   the 64-lane one. The console's scalars go with the wave, which skips only when no lane
   is left: the body's sampler is the one read. It now translates for 32-lane waves.
+- **Eyes and glasses glowing in cutscenes** (2026-11-28). Not the tile classifier
+  `2cc4c197ee29e291` that bisection first pointed at: it heads a chain of ray-traced
+  reflections (ray generation `7168dd781ca7efb9`, an octant histogram `03e3e26783a5799b`,
+  a sort, then four programs that walk the ray-tracing structure with
+  `image_bvh_intersect_ray`). The structure builder is off unless
+  `VICTORY_BVH_BUILDER=1`, so those rays walked memory nothing built, missed, and brought
+  back the sky; smooth surfaces glowed. Dropping any link of the chain fixed the eyes.
+  Now every program that walks a structure is dropped while the builder is off
+  (`walks_unbuilt`, pipeline.rs); the frame keeps its screen-space and probe reflections.
 - **Every ray missed**: the dispatch flag that says counts are threads, not groups.
 
 ## Measured and not worth it

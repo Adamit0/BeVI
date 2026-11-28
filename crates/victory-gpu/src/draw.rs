@@ -2632,6 +2632,13 @@ impl State {
             }
             return;
         }
+        // Its rays would walk structures nothing built.
+        if crate::pipeline::walks_unbuilt(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("walks a ray-tracing structure the builder, which is off, did not build".to_owned());
+            return;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
@@ -3784,7 +3791,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs()
+            || crate::pipeline::walks_unbuilt(self.pipeline as This)
+        {
             return false;
         }
         const DRAW: u32 = 0;

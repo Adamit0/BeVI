@@ -30,12 +30,6 @@ What is known to be wrong:
 - Rooms with little direct light are too dark without `-RayTracing`.
 - Memory: the world takes 26-28 GB of the PC's memory; with 32 GB little is left
   and the title waits on the disk more (textures late, loading mid-scene).
-- Eyes glow in cutscenes. It comes from one of the compute programs written for
-  the console's 64-lane waves (the tile classifier `2cc4c197ee29e291`), which
-  now run on GeForce cards (32 lanes) as two halves. Without them
-  (`VICTORY_WAVE_WIDE_LAST=0`) the water is drawn white and faces get white
-  patches, which is worse. `VICTORY_WAVE_BLOCKS=1` with `victory translate`
-  shows how each one is split.
 - Some faces in cutscenes (the woman with sunglasses) look speckled.
 - Two of the console's ways to make pipelines from compiled programs (device
   methods 0x1c8 and 0x218) are not done; the title draws without them by
