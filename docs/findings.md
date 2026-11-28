@@ -208,6 +208,16 @@ in that order of size:
   (`VICTORY_SPANS_WIDE`, on): 2.1-3.6 ms a pass where one thread took 3.4-5 ms. The
   close waits did not move visibly, and the frames of that run were all loading.
 
+- The card waits for the heaps' records, not the submitting thread
+  (`VICTORY_HEAP_WAIT_CARD`, on; runs av154hw and av155hw, 2026-11-29). A submission sent
+  ahead whose round of the heaps' records is not done goes to the queue at once, behind
+  `ID3D12CommandQueue::Wait` on a fence that the records' thread signals when its round is
+  over (it makes the slots that waited for a texture first). The thread's wait went from
+  5-9 ms a frame to under 1. In the steady world phases of av155hw (6 s each, 1,400-1,900
+  draws) the four phases with it had medians of 54-57 ms against 60-63 for their
+  neighbours without it, and more frames each. A round now serves every submission that
+  asked before it began, instead of one round each.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the

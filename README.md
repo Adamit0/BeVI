@@ -9,7 +9,7 @@ picture. It is not there yet.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands (2026-11-28)
+## Where it stands (2026-11-29)
 
 Tested on one machine: Windows 11, Intel Core Ultra 7, 32 GB of DDR5, RTX 5070 Ti
 Laptop (12 GB), the game on an external USB SSD, the Series X profile.
@@ -92,6 +92,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **A 1440p output drawn at 1080p** by the title's own upscaler.
 - **List calls are written down, not carried out, on the title's threads**
   (`VICTORY_THIN`), and submissions are prepared by threads of ours and joined.
+- **The card waits, not the preparing thread**: a submission whose descriptor
+  records are still being copied goes to the queue at once, behind a wait of the
+  card for them (`VICTORY_HEAP_WAIT_CARD`, 2026-11-29): 4-8 ms off a world frame.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put

@@ -5654,6 +5654,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
+        // Sent ahead, the lists may go before the round is done: the card
+        // waits for it (`crate::descriptor::SyncedHeaps::on_card`).
+        let heaps_synced = if late { heaps_synced.on_card(&self.queue) } else { Some(heaps_synced) };
         drop(heaps_synced);
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.

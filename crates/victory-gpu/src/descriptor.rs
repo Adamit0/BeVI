@@ -218,11 +218,23 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
+            /// A round is over, however it ends: those asked for before it
+            /// began are done.
+            struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    // What a submission sent behind the card's wait leaves
+                    // after the round ([`SyncedHeaps::on_card`]).
+                    if on_card() {
+                        make_waiting();
+                    }
+                    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    rounds.1 = rounds.1.max(self.0);
+                    if let Some(fence) = HEAP_FENCE.get() {
+                        // SAFETY: a fence of ours.
+                        let _ = unsafe { fence.0.Signal(rounds.1) };
+                    }
+                    drop(rounds);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -244,10 +256,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                let upto = r.0;
                 drop(r);
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
-                    Over
+                    Over(upto)
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
@@ -266,6 +279,89 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
+}
+
+/// The fence the thread of [`sync_heaps`] signals with the rounds done, for
+/// the card to wait on ([`SyncedHeaps::on_card`]).
+#[cfg(windows)]
+struct HeapFence(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
+// SAFETY: fences are free-threaded.
+#[cfg(windows)]
+unsafe impl Send for HeapFence {}
+#[cfg(windows)]
+unsafe impl Sync for HeapFence {}
+
+#[cfg(windows)]
+static HEAP_FENCE: std::sync::OnceLock<HeapFence> = std::sync::OnceLock::new();
+
+/// Submissions sent behind a wait of the card for their heaps' records,
+/// since the last frame line.
+#[cfg(windows)]
+static ON_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a submission sent ahead whose heaps' records are not done yet
+/// goes to the queue at once, behind a wait of the card for them, instead
+/// of the submitting thread waiting (`VICTORY_HEAP_WAIT_CARD=0`: it waits,
+/// as before). The slots made in the round are read by the card only when
+/// the lists run, and the host's tables are volatile. The thread waited
+/// 5-9 ms a frame; frames of the world 4-8 ms shorter (run av155hw).
+#[cfg(windows)]
+fn on_card() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_WAIT_CARD") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WAIT_CARD").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// Done, or left to `queue`: what comes on it from now on waits for the
+    /// round ([`on_card`]). Back if the caller is to wait.
+    pub(crate) fn on_card(mut self, queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> Option<SyncedHeaps> {
+        let mine = self.0?;
+        if !on_card() {
+            return Some(self);
+        }
+        let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        if rounds.1 >= mine {
+            self.0 = None;
+            return None;
+        }
+        // Made under the lock, at the rounds done: the thread signals it under
+        // the same lock from then on.
+        let fence = match HEAP_FENCE.get() {
+            Some(fence) => fence,
+            None => {
+                // SAFETY: plain calls on the host's own queue and device.
+                let made = unsafe {
+                    let mut device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
+                    queue.GetDevice(&mut device).ok().and(device).and_then(|device| {
+                        device
+                            .CreateFence::<windows::Win32::Graphics::Direct3D12::ID3D12Fence>(
+                                rounds.1,
+                                windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
+                            )
+                            .ok()
+                    })
+                };
+                let Some(made) = made else {
+                    return Some(self);
+                };
+                let _ = HEAP_FENCE.set(HeapFence(made));
+                HEAP_FENCE.get()?
+            }
+        };
+        drop(rounds);
+        // SAFETY: the host's queue and a fence of ours.
+        if unsafe { queue.Wait(&fence.0, mine) }.is_err() {
+            return Some(self);
+        }
+        ON_CARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0 = None;
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -540,7 +636,7 @@ pub(crate) fn sync_line(frames: f64) {
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
-         draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
+         draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for, {:.1} submissions sent behind a wait of the card instead, VICTORY_HEAP_WAIT_CARD); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
          {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
         pages as f64 / frames,
@@ -550,6 +646,7 @@ pub(crate) fn sync_line(frames: f64) {
         later as f64 / frames,
         micros as f64 / 1000.0 / frames,
         waited as f64 / 1000.0 / frames,
+        ON_CARD.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
         kinds[0],
         kinds[1],
         kinds[2],
