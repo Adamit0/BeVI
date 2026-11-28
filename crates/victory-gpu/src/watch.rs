@@ -1206,7 +1206,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> Held {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -1425,11 +1426,90 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_lock() {
-        return g;
+#[track_caller]
+fn guards() -> Held {
+    #[cfg(feature = "diagnostics")]
+    let at = std::panic::Location::caller().line();
+    let g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(_) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+    };
+    Held {
+        g,
+        #[cfg(feature = "diagnostics")]
+        at,
+        #[cfg(feature = "diagnostics")]
+        since: std::time::Instant::now(),
     }
-    waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The guards' lock held; with diagnostics, how long and where it was taken
+/// is counted ([`HOLDS`]).
+struct Held {
+    g: std::sync::MutexGuard<'static, Guards>,
+    #[cfg(feature = "diagnostics")]
+    at: u32,
+    #[cfg(feature = "diagnostics")]
+    since: std::time::Instant,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = self.since.elapsed().as_nanos() as u64;
+        let at = u64::from(self.at);
+        for slot in &HOLDS {
+            let line = slot[0].load(Relaxed);
+            let mine = line == at
+                || line == 0
+                    && match slot[0].compare_exchange(0, at, Relaxed, Relaxed) {
+                        Ok(_) => true,
+                        Err(now) => now == at,
+                    };
+            if mine {
+                slot[1].fetch_add(1, Relaxed);
+                slot[2].fetch_add(ns, Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+/// Where the guards' lock was taken (this file's line), how often and for
+/// how many nanoseconds it was held there, since the last log line.
+#[cfg(feature = "diagnostics")]
+static HOLDS: [[std::sync::atomic::AtomicU64; 3]; 48] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 48];
+
+/// [`HOLDS`], the longest first, taken, for the log: per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lock_holds(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut all: Vec<(u64, u64, u64)> = HOLDS
+        .iter()
+        .map(|slot| (slot[0].load(Relaxed), slot[1].swap(0, Relaxed), slot[2].swap(0, Relaxed)))
+        .filter(|h| h.0 != 0 && h.1 != 0)
+        .collect();
+    all.sort_by_key(|h| std::cmp::Reverse(h.2));
+    all.iter()
+        .take(8)
+        .map(|(line, n, ns)| format!("watch.rs:{line} {:.0} {:.2} ms", *n as f64 / frames, *ns as f64 / 1e6 / frames))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -2526,7 +2606,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+fn title_memory_changed(at: usize, len: usize) -> Held {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
