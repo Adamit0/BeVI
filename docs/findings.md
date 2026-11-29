@@ -323,6 +323,32 @@ asked to (av167same): 74 pages of 258,000, so dropped. The copies on a thread of
 (`VICTORY_MAP_LATER=1`, av169later) again: steady medians 54.6 ms with it against 54.3
 without, and the title's work per frame longer, so it stays off.
 
+### What holds the steady frame at 1080p: the submitting thread, and the guards' lock (runs av166prof and av170beside, 2026-11-29)
+
+In the steady world the submitting thread (`victory-submit`) works about as long as a frame
+(the A/B lines' "that thread worked", 50-55 ms against frames of 50-55 ms): it sets the
+pace. The title's recording threads are busy a quarter of the time, the five wide threads
+a tenth, the title's own threads at most half. In av166prof the submitting thread's time
+went to:
+
+- refreshes on the wide threads, 33 %, 14 % of it waiting for the last of them;
+- the host copies' updates (`Batch::update`), 16 %;
+- the kernel's write watch (`GetWriteWatch`), about 10 %;
+- copies of title memory (`copy_mapped`), 7 %;
+- waits for the guards' lock (`watch::guards`, under `update_free`), 6 %.
+
+The guards' lock is held 10-16 ms a frame in all, most of it in `guard` (watch.rs:1803)
+while it makes runs of blocks read-only, and waited for 45-300 ms a frame summed over the
+threads. The largest waits are the title's write faults (watch.rs:2738, 30-88 ms), then
+`guard`'s own first look (1778). A frame makes 365-1,700 blocks read-only again and takes
+400-550 write faults.
+
+The title's writes put in beside the guards (`VICTORY_STORE_BESIDE=1` and
+`VICTORY_COPY_BESIDE=1`, both off), A/B'd together in av170beside: the copies beside the
+guards took a quarter of the faults away (137-182 a frame against 174-310), but the waits
+and the frames stayed within the noise (steady medians 51.4-61.2 ms with either or both,
+53.4-63.7 with neither). Both stay off.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -333,20 +359,24 @@ without, and the title's work per frame longer, so it stays off.
    Locks by region of the address space, or the protection changes taken out of the lock,
    would let these go side by side.
 
-1. The title's recording threads at 1080p: the descriptor tables `State::tables` makes
+1. The submitting thread at 1080p: it works as long as a frame. Its pieces are each 5-10 %
+   (refreshes, updates, the write watch, copies, the guards' lock), so the next step is
+   preparing two submissions at once where they touch no common host copy, or doing the
+   guards' protection changes without the lock held.
+2. The title's recording threads at 1080p: the descriptor tables `State::tables` makes
    for each draw, 30-50 µs a call and thousands a frame (made afresh in every list, the
    title's own mirrored slot by slot). Keeping fresh tables from one list to the next,
    while their records and views are unchanged, would save most of it. Then the
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
-2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+3. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2; not measured here yet), and the passes that run for nothing
    without rays.
-3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
+4. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
    pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
-4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
+5. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
    budget, so that every later draw of it is empty. The log's frame line counts them;
    `VICTORY_INDIRECT_REST=0` is the experiment.
-5. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
+6. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
    (`VICTORY_MEMORY_MAP=1` lists it).
 
 ## The other repositories, compared
