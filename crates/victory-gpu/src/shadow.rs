@@ -2006,8 +2006,9 @@ fn back_piece(
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
-/// compared, changed runs put in, and their bytes.
-static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// compared, changed runs put in, their bytes, and nanoseconds comparing
+/// pages (with diagnostics).
+static MERGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2029,8 +2030,8 @@ pub(crate) fn stale_why() -> &'static str {
 }
 
 /// [`MERGED`], taken.
-pub(crate) fn merged_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
+pub(crate) fn merged_stats() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -3589,7 +3590,19 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            #[cfg(feature = "diagnostics")]
+            let (asking, mine) = (std::time::Instant::now(), crate::watch::mine());
+            let asked = crate::watch::writes(a, e, true);
+            #[cfg(feature = "diagnostics")]
+            {
+                let after = crate::watch::mine();
+                crate::host::under_count(4, 1);
+                crate::host::under_count(5, asking.elapsed().as_nanos() as u64);
+                for i in 0..3 {
+                    crate::host::under_count(6 + i, after[i] - mine[i]);
+                }
+            }
+            let Some((now, written)) = asked else {
                 note_stale(1);
                 return true;
             };
@@ -3608,8 +3621,12 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
+            #[cfg(feature = "diagnostics")]
+            let locking = std::time::Instant::now();
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            crate::host::under_count(9, locking.elapsed().as_nanos() as u64);
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
@@ -3643,11 +3660,15 @@ impl Shadow {
             };
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
+            #[cfg(feature = "diagnostics")]
+            let paging = std::time::Instant::now();
             if stale.len() > 2 && under_wide() {
                 crate::land::each_under(stale.len(), &one);
             } else {
                 (0..stale.len()).for_each(one);
             }
+            #[cfg(feature = "diagnostics")]
+            MERGED[3].fetch_add(paging.elapsed().as_nanos() as u64, Ordering::Relaxed);
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
             for (i, runs) in done.into_iter().enumerate() {
@@ -3704,9 +3725,16 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let title = &mut title[..n];
+            #[cfg(feature = "diagnostics")]
+            let reading = std::time::Instant::now();
             if !crate::host::read_into(lo as *const u8, title) {
                 return Ok(None);
             }
+            #[cfg(feature = "diagnostics")]
+            let finding = {
+                crate::host::under_count(10, reading.elapsed().as_nanos() as u64);
+                std::time::Instant::now()
+            };
             MERGED[0].fetch_add(1, Ordering::Relaxed);
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
@@ -3715,6 +3743,11 @@ impl Shadow {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
                 let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                #[cfg(feature = "diagnostics")]
+                let putting = {
+                    crate::host::under_count(11, finding.elapsed().as_nanos() as u64);
+                    std::time::Instant::now()
+                };
                 let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
                 let copies = runs.iter().filter(own).count() as i64;
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
@@ -3727,6 +3760,8 @@ impl Shadow {
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::host::under_count(12, putting.elapsed().as_nanos() as u64);
                 return Ok(Some(runs));
             }
             let runs = changed_runs(title, held);

@@ -3083,6 +3083,33 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
 }
 
+/// Of [`stale_under_flights`], since the last frame line: nanoseconds going
+/// over the refreshes, nanoseconds putting the title's bytes in, the
+/// refreshes, the copies shaders may write (counted with diagnostics).
+/// Then of the putting in: the ranges asked about, nanoseconds asking, the
+/// kernel askings among them, those refused, their nanoseconds; nanoseconds
+/// waiting for the copies' locks; of the pages of copies in the card's
+/// memory, nanoseconds reading title memory, finding the changed words,
+/// putting them in.
+static UNDER: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+
+/// [`UNDER`], from `at` on.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn under_count(at: usize, n: u64) {
+    UNDER[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Adds the time since its instant to its count when dropped.
+#[cfg(feature = "diagnostics")]
+struct Elapsed<'a>(&'a std::sync::atomic::AtomicU64, std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Elapsed<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -3096,9 +3123,13 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    #[cfg(feature = "diagnostics")]
+    let walk = std::time::Instant::now();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::Refresh(shadow, address, len) = step {
+                #[cfg(feature = "diagnostics")]
+                UNDER[2].fetch_add(1, Ordering::Relaxed);
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
@@ -3112,6 +3143,13 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    {
+        UNDER[0].fetch_add(walk.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        UNDER[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+    }
+    #[cfg(feature = "diagnostics")]
+    let _merging = Elapsed(&UNDER[1], std::time::Instant::now());
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -3714,7 +3752,8 @@ fn late_line(frames: f64) {
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
-            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote",
+            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out \
+             of what shaders wrote; {:.2} copies into textures out of what shaders wrote",
             t[0],
             t[1] / 1024.0,
             t[2],
@@ -3726,11 +3765,29 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
     if late_exact() {
-        let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        let [pages, runs, bytes, paged] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        let u: Vec<f64> = UNDER.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
-            bytes / (1 << 20) as f64
+             {runs:.0} changed runs, {:.2} MB; {:.2} ms going over {:.0} refreshes for {:.0} copies shaders may write, \
+             {:.2} ms putting the bytes in ({:.2} of them comparing pages; {:.2} asking about {:.0} ranges, {:.0} kernel askings, \
+             {:.0} of them refused, {:.2} ms in the kernel; {:.2} ms waiting for the copies' locks; of pages of copies in the card's memory {:.2} ms reading, \
+             {:.2} finding the changed words, {:.2} putting them in)",
+            bytes / (1 << 20) as f64,
+            u[0] / 1e6,
+            u[2],
+            u[3],
+            u[1] / 1e6,
+            paged / 1e6,
+            u[5] / 1e6,
+            u[4],
+            u[6],
+            u[7],
+            u[8] / 1e6,
+            u[9] / 1e6,
+            u[10] / 1e6,
+            u[11] / 1e6,
+            u[12] / 1e6,
         );
     }
 }
@@ -7651,6 +7708,19 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    let o: Vec<f64> = crate::watch::once_asks().iter().map(|&n| n as f64 / frames).collect();
+    tracing::info!(
+        "the submission's one asking per frame: {:.1} ms asking ranges together, {:.0} kernel askings, {:.0} of them refused, \
+         {:.1} ms in the kernel; {:.1} ms asking the rest one by one, {:.0} kernel askings, {:.0} of them refused, {:.1} ms in the kernel",
+        o[0] / 1e6,
+        o[1],
+        o[2],
+        o[3] / 1e6,
+        o[4] / 1e6,
+        o[5],
+        o[6],
+        o[7] / 1e6,
+    );
     let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "the refreshes ahead of the steps per frame: {:.1} ms finding the spans, {:.1} telling those known to copy nothing, {:.1} \
@@ -9035,7 +9105,7 @@ impl Meter {
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes over                      {compared:.0} pieces",
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes over {compared:.0} pieces",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

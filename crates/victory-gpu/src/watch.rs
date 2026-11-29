@@ -240,6 +240,45 @@ impl Drop for Asking {
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Diagnostics: this thread's kernel askings so far, those refused, and
+    /// their nanoseconds, for [`ask_once`]'s count of its own.
+    #[cfg(feature = "diagnostics")]
+    static MINE: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Since the last frame line, [`ask_once`]'s own: its nanoseconds, the
+/// kernel askings in it, those refused, their nanoseconds; then the same of
+/// its [`ask_rest`].
+#[cfg(feature = "diagnostics")]
+static ONCE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// This thread's kernel askings so far, those refused, and their
+/// nanoseconds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mine() -> [u64; 3] {
+    MINE.with(|m| m.get())
+}
+
+/// [`ONCE`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn once_asks() -> [u64; 8] {
+    std::array::from_fn(|i| ONCE[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Adds to [`ONCE`] from `at` what `work` took, and this thread's kernel
+/// askings in it.
+#[cfg(feature = "diagnostics")]
+fn once_count<R>(at: usize, work: impl FnOnce() -> R) -> R {
+    let started = std::time::Instant::now();
+    let before = MINE.with(|m| m.get());
+    let r = work();
+    let after = MINE.with(|m| m.get());
+    use std::sync::atomic::Ordering::Relaxed;
+    ONCE[at].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    for i in 0..3 {
+        ONCE[at + 1 + i].fetch_add(after[i] - before[i], Relaxed);
+    }
+    r
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was
@@ -272,6 +311,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
+            MINE.with(|m| {
+                let [n, refused, ns] = m.get();
+                m.set([n + 1, refused + u64::from(failed), ns + started.elapsed().as_nanos() as u64]);
+            });
         }
         if failed {
             return None;
@@ -532,8 +575,16 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
+    #[cfg(feature = "diagnostics")]
+    {
+        once_count(0, || ask_ahead(ranges));
+        once_count(4, || ask_rest(ranges));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        ask_ahead(ranges);
+        ask_rest(ranges);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the

@@ -542,6 +542,38 @@ frames were longer than with 5 in four pairs of six: there are 8 fast cores, and
 title's threads want them too. The default is now two fifths of the logical processors,
 2 to 8 (8 here, where it was a quarter, 2 to 6).
 
+### The write watch and the title's bytes under flights, taken apart (runs av192once to av202pf, 2026-11-29)
+
+The submission's one asking (`watch::ask_once`) now counts its own kernel calls
+(av192once, steady world, per frame). Asking ranges together took 4-5 ms in about 140
+`GetWriteWatch` calls, none refused. The rest one by one took 0.8-1.2 ms in about 90.
+Each call takes about 20 microseconds, and the kernel serializes them. Putting the
+ranges on several threads (av193askw, not kept) made the asking slower.
+
+A timeline of six frames (av194tl) had the submitting thread's largest piece of its own
+in "the title's bytes under flights' writes" (`stale_under_flights`), 3-6 ms a frame.
+Counts in it (av195under to av199page, steady world, per frame):
+
+- Going over the submission's 10,000-25,000 refreshes to find the 100-400 copies that
+  shaders may be writing: 0.5-1.3 ms. Taking each list's spans from when it closed
+  instead (`VICTORY_LIST_SPANS`, av197spans, not kept) saved nothing: the cost is per
+  copy (about 4,500, each with a lock), not per refresh.
+- Asking the journal about 100-550 ranges: 0.4-3 ms, with no kernel calls at all.
+- The copies' locks: 0-1 ms of waiting.
+- Comparing pages: 1-8 ms for 60-580 pages and 10,000-66,000 changed runs. About
+  4.5 microseconds to read 4 KiB of title memory and 7 to find its changed words
+  against the CPU's side.
+
+At those speeds, 4 KiB is read at about 1 GB/s. A probe (av200probe) read a buffer
+shared with the card at 16.7 GB/s, against 17.8 for the PC's own memory, so the CPU's
+side is cached. `QueryWorkingSetEx` (av201ws) found every page compared in the process's
+memory, so no page faults are involved. The pages are cold: other threads have pushed
+them out of the caches, and each line is a wait for memory. Asking for the next page's
+lines while one is compared (`VICTORY_UNDER_PREFETCH`, av202pf, not kept) took reading
+from 4.0 to 2.3 microseconds a page and finding from 6.7 to 4.5. The compare as a whole
+did not get faster (13 to 15 microseconds a page), and the frames did not either.
+Comparing on several threads (`VICTORY_UNDER_WIDE`) is what `-Nvidia` turns off.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -561,6 +593,9 @@ title's threads want them too. The default is now two fifths of the logical proc
    the sending thread adds nothing in the steady world (av180sendplay). What is left is
    making each piece cheaper, the refreshes first (12-14 ms a frame on a core, 41-45 MB).
    The card is not the wall: it works about 32 ms a frame and waits 20 (av183names).
+   The write watch is about 20 microseconds a kernel call, about 230 calls a frame. The
+   title's bytes under flights are bound by memory (av199page to av202pf, above). Fewer
+   pages to compare is what would help: only those a flight may really write.
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
