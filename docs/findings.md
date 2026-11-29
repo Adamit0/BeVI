@@ -574,6 +574,14 @@ from 4.0 to 2.3 microseconds a page and finding from 6.7 to 4.5. The compare as 
 did not get faster (13 to 15 microseconds a page), and the frames did not either.
 Comparing on several threads (`VICTORY_UNDER_WIDE`) is what `-Nvidia` turns off.
 
+Fewer pages: a copy's pages are compared in the span from its first refresh in the
+submission to its last. Comparing only those that a refresh meets
+(`VICTORY_UNDER_REFRESHED`, av203ref, not kept) left out 0-2 pages a frame of 50-240.
+The refreshes cover the span, so it was not too wide. The pages compared are those the
+title wrote, in a range a flight declared it writes, that the submission reads. Fewer
+than that would need to know which bytes the shaders will write, which the CPU learns
+only once they did.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -594,8 +602,8 @@ Comparing on several threads (`VICTORY_UNDER_WIDE`) is what `-Nvidia` turns off.
    making each piece cheaper, the refreshes first (12-14 ms a frame on a core, 41-45 MB).
    The card is not the wall: it works about 32 ms a frame and waits 20 (av183names).
    The write watch is about 20 microseconds a kernel call, about 230 calls a frame. The
-   title's bytes under flights are bound by memory (av199page to av202pf, above). Fewer
-   pages to compare is what would help: only those a flight may really write.
+   title's bytes under flights are bound by memory (av199page to av202pf, above), and the
+   pages compared are already only those the submission reads (av203ref, above).
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
