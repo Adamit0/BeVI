@@ -1255,6 +1255,17 @@ fn lazy_prelude() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a host list's prelude records into the list's own allocator
+/// (`VICTORY_PRELUDE_SHARED=0`: an allocator of its own, as before). The
+/// prelude is recorded at submission, when the list is closed, and both are
+/// reset together, when both have run. A command allocator costs 3.6 KB
+/// until a list records into it; the first recording takes some 450 KB of
+/// the driver's heap, which the allocator keeps (`texture.rs`
+/// `driver_heap_costs`). In the world 1,700 preludes were alive.
+fn prelude_shared() -> bool {
+    crate::toggled!("VICTORY_PRELUDE_SHARED")
+}
+
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
 const STAMPS: u32 = 4096;
@@ -4144,6 +4155,29 @@ impl Host {
         list
     }
 
+    /// A closed list for the prelude of `list`, on that list's allocator
+    /// ([`prelude_shared`]).
+    fn shared_prelude(&self, list: &HostList) -> Option<Prelude> {
+        // SAFETY: plain creation on an allocator no list records into: the
+        // list is closed, being submitted. Closed at once.
+        let made: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
+            (|| {
+                let prelude: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &list.allocator, None)?;
+                prelude.Close()?;
+                Ok(prelude)
+            })()
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(prelude) => Some((list.allocator.clone(), prelude)),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -6860,15 +6894,22 @@ impl HostList {
         }
         let Some((allocator, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| {
+                host().and_then(|h| if prelude_shared() { h.shared_prelude(self) } else { h.make_prelude() })
+            })
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // On the list's own allocator ([`prelude_shared`]) it records after
+        // the list's commands, which stay: the allocator is reset with the
+        // list.
+        let shared = allocator.as_raw() == self.allocator.as_raw();
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for), nor is the list whose allocator it may share, which is
+        // closed; the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+            (if shared { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);

@@ -2089,6 +2089,138 @@ mod allocation_costs {
         drop(all);
     }
 
+    /// What the objects the host makes in the thousands cost the PC's memory
+    /// beside their own bytes: the heaps' allocated bytes (all heaps of the
+    /// process: the runtime's and the driver's records) and the private
+    /// bytes, per object. In the world the process heap held 4.9 GB, 1 GB
+    /// of it ours (av206mem).
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn driver_heap_costs() {
+        use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        fn heaps() -> u64 {
+            let mut handles = vec![std::ptr::null_mut(); 256];
+            // SAFETY: a buffer of that many handles.
+            let n = unsafe { GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) } as usize;
+            handles[..n.min(handles.len())]
+                .iter()
+                .map(|&h| {
+                    let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, cbAllocated: 0, cbCommitted: 0, cbReserved: 0, cbMaxReserve: 0 };
+                    // SAFETY: a heap of the process and a sized structure.
+                    unsafe { HeapSummary(h, 0, &mut s) };
+                    s.cbAllocated as u64
+                })
+                .sum()
+        }
+        fn private() -> u64 {
+            use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            // SAFETY: our own process and a sized structure.
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+            c.PagefileUsage as u64
+        }
+        fn cost<T>(what: &str, n: usize, own_bytes: u64, make: &mut dyn FnMut(usize) -> T) -> Vec<T> {
+            let (h, p) = (heaps(), private());
+            let began = std::time::Instant::now();
+            let all: Vec<T> = (0..n).map(make).collect();
+            let took = began.elapsed().as_secs_f64() * 1e6 / n as f64;
+            let (dh, dp) = (heaps().saturating_sub(h), private().saturating_sub(p));
+            println!(
+                "{what}: {n} of them, heaps {:.1} KB each, private {:.1} KB each ({:.1} KB beside their own bytes), {took:.0} us each",
+                dh as f64 / 1024.0 / n as f64,
+                dp as f64 / 1024.0 / n as f64,
+                (dp as f64 - (own_bytes * n as u64) as f64) / 1024.0 / n as f64,
+            );
+            all
+        }
+        // Textures placed in blocks, as `pool.rs` makes them.
+        let desc = texture(256);
+        // SAFETY: plain query.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+        let block = 64u64 << 20;
+        let per = (block / info.SizeInBytes) as usize;
+        let n = 6000usize;
+        let blocks: Vec<ID3D12Heap> = (0..n.div_ceil(per))
+            .map(|_| {
+                let d = D3D12_HEAP_DESC {
+                    SizeInBytes: block,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    ..Default::default()
+                };
+                let mut heap = None;
+                // SAFETY: plain creation.
+                unsafe { device.CreateHeap(&d, &mut heap) }.expect("heap");
+                heap.unwrap()
+            })
+            .collect();
+        let textures = cost("BC7 256x256 textures placed in blocks", n, 0, &mut |i| {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: a free place in a live heap.
+            unsafe { device.CreatePlacedResource(&blocks[i / per], (i % per) as u64 * info.SizeInBytes, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut out) }.expect("placed");
+            out.unwrap()
+        });
+        let small = texture(64);
+        let committed_textures = cost("BC7 64x64 textures committed", 2000, 0, &mut |_| committed(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE, &small));
+        let shared = cost("shared buffers of 64 KB (system memory, write-back)", 2000, 64 << 10, &mut |_| host.shared_buffer(64 << 10).unwrap().0);
+        let shared_big = cost("shared buffers of 1 MB", 500, 1 << 20, &mut |_| host.shared_buffer(1 << 20).unwrap().0);
+        let uploads = cost("upload buffers of 64 KB", 2000, 64 << 10, &mut |_| host.upload_buffer(64 << 10).unwrap().0);
+        let lists = cost("host lists, new", 300, 0, &mut |_| host.new_list().unwrap());
+        let allocators = cost("command allocators alone", 300, 0, &mut |_| {
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap()
+        });
+        let one: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let bare = cost("command lists on one allocator, closed", 300, 0, &mut |_| {
+            // SAFETY: plain creation; closed at once, so the next may record.
+            let l: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &one, None) }.unwrap();
+            unsafe { l.Close() }.unwrap();
+            l
+        });
+        drop((allocators, bare));
+        // What an allocator keeps: lists that recorded many commands, reset.
+        let (from, to) = (host.shared_buffer(1 << 20).unwrap().0, host.shared_buffer(1 << 20).unwrap().0);
+        let (h, p) = (heaps(), private());
+        for list in &lists {
+            for i in 0..4000u64 {
+                // SAFETY: two live buffers, a list open for recording.
+                unsafe { list.list.CopyBufferRegion(&to, i % 256 * 4096, &from, i % 256 * 4096, 4096) };
+            }
+            list.close();
+        }
+        let (dh, dp) = (heaps().saturating_sub(h), private().saturating_sub(p));
+        println!(
+            "host lists after 4,000 copies each: heaps {:.1} KB each, private {:.1} KB each",
+            dh as f64 / 1024.0 / lists.len() as f64,
+            dp as f64 / 1024.0 / lists.len() as f64
+        );
+        let (h, p) = (heaps(), private());
+        // (Nothing runs them.)
+        for list in &lists {
+            list.reset();
+        }
+        println!(
+            "after their reset: heaps {:+.1} KB each, private {:+.1} KB each",
+            (heaps() as f64 - h as f64) / 1024.0 / lists.len() as f64,
+            (private() as f64 - p as f64) / 1024.0 / lists.len() as f64
+        );
+        let (h, p) = (heaps(), private());
+        drop(textures);
+        drop(committed_textures);
+        drop(shared);
+        drop(shared_big);
+        drop(uploads);
+        drop(lists);
+        println!(
+            "all let go: heaps {:+.0} MB, private {:+.0} MB",
+            (heaps() as f64 - h as f64) / f64::from(1 << 20),
+            (private() as f64 - p as f64) / f64::from(1 << 20)
+        );
+    }
+
     /// What a look at how much of a texture is there costs: by questions to
     /// the host, and by the runtime's record of its views.
     #[test]

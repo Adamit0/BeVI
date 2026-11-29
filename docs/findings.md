@@ -679,10 +679,46 @@ Fewer idle host lists (`VICTORY_IDLE_LISTS=128` against 512, av209idle, not kept
 another 130 lists. But the host then made 15 lists a frame, which took 16.6 ms, and frames
 went to 104-150 ms. That agrees with the note at `IDLE_MOST`.
 
+What the driver keeps for each kind of object, measured on its own (`texture.rs`
+`driver_heap_costs`, RTX 5070 Ti Laptop, per object):
+
+| Object | Heaps (KB) | Private beside its own bytes (KB) |
+| --- | --- | --- |
+| Texture placed in a block | 5.8 | 6.0 |
+| Texture committed | 5.5 | 70 |
+| Shared buffer | 4.0-4.5 | 6-9 |
+| Upload buffer | 3.9 | 4.3 |
+| Command allocator, nothing recorded | 3.2 | 3.6 |
+| Command list on an allocator already used | 21.5 | 228 |
+| Host list (an allocator and a list), new | 477 | 699 |
+| The same after 4,000 copies recorded | +152 | +689 |
+
+So the 46,000 host textures cost the heap about 270 MB. The host lists cost much more. An
+allocator's first recording takes some 450 KB of the heap, and the allocator keeps that and
+whatever more its longest recording took.
+
+A list's prelude had an allocator of its own. A prelude runs the texture transitions and
+twin copies a list needs before it. It is recorded at submission, when the list is closed,
+and reset with the list once both have run. Now it records into the list's own allocator,
+after the list's commands (`VICTORY_PRELUDE_SHARED=0` turns that off).
+
+In av211pre, in the world, against av208late:
+
+| | av208late | av211pre |
+| --- | --- | --- |
+| Heap (MB) | 4,614 | 3,899 |
+| Private (GB) | 27.2 | 26.7 |
+| Last steady frame medians (ms) | 79-86 | 80-88 |
+
+1,550 preludes were made either way. One run with it (av210pre) had the world arrive late
+and its phases fell in the loading. The world now arrives 140-150 s into a run against
+117-128 s before av209idle, with or without the change.
+
 The memory still in reach:
 
-- The 3.6 GB of the heap that is the runtime's and the driver's. That is about 46,000 host
-  textures, 15,000 shared buffers and 1,700 host lists.
+- The heap's 2.9 GB that is the runtime's and the driver's. The lists alone are some 3,300
+  list objects of 228 KB each, privately.
+- About 900 host lists in flight or waiting out the bury lag.
 - The 5.2 GB shared with the card.
 
 ## What is next

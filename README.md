@@ -104,7 +104,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **Fewer command lists held for nothing**: a list of the threads that translate the
   title's calls takes a host list only when its recording begins, not right after its
   submission (`VICTORY_BACK_HOSTS_LATE`, 2026-11-29). That is about 350 fewer host
-  lists, 0.5 GB less heap and 0.9 GB less private memory in the world.
+  lists, 0.5 GB less heap and 0.9 GB less private memory in the world. A list's prelude
+  (the transitions run before it) records into the list's own allocator
+  (`VICTORY_PRELUDE_SHARED`): 0.7 GB less of the driver's heap.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put
