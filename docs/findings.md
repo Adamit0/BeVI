@@ -349,6 +349,32 @@ guards took a quarter of the faults away (137-182 a frame against 174-310), but 
 and the frames stayed within the noise (steady medians 51.4-61.2 ms with either or both,
 53.4-63.7 with neither). Both stay off.
 
+### The guards' protection changes with the lock let go: no gain (runs av171unl and av172unl, 2026-11-29; not kept)
+
+`guard()` makes the runs of blocks it reports written read-only with `VirtualProtect`,
+and held the guards' lock all the while. The experiment (`VICTORY_GUARD_UNLOCKED`) noted
+the runs as pending under the lock, let it go for the `VirtualProtect` calls, and took it
+again to note them guarded and clean. Every other asking left a pending run alone.
+Whatever opens blocks or changes their mapping waited for the pending runs it touched:
+the title's write faults, our own writes, the kernel's reads, and the runtime's
+remappings, splits and frees. The unit tests of the watch passed, ten times over for the
+tests of many askers. Neither run showed a removed device, a panic or a lost write.
+
+- **av171unl:** all the runs of one asking were noted done together. A title fault on
+  one of them waited for all of them.
+- **av172unl:** each run was done on its own.
+
+In both runs the steady world was the same or slightly slower with it.
+
+| av172unl, steady phases 26-35 | With it | Without it |
+| --- | --- | --- |
+| Frame medians | 35.5-53.7 ms | 37.0-48.0 ms |
+| Wait for the guards' lock, per frame | 2.7-30 ms | 1.2-11 ms |
+| Blocks made read-only, per frame | 150-630 | 125-330 |
+
+Taking the lock once more per run costs more waits than the shorter holds save. The
+guards' lock is not what holds the frame. The code is not kept.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -356,13 +382,13 @@ and the frames stayed within the noise (steady medians 51.4-61.2 ms with either 
    changes inside) and by the title's own faults on guarded blocks (`:2713`, 450-600 a
    frame, 5 ms). The refreshing threads spend about 40% of their busy time waiting for it,
    the submitting thread 6%, and the title's threads stand behind it when they fault.
-   Locks by region of the address space, or the protection changes taken out of the lock,
-   would let these go side by side.
+   Taking the protection changes out of the lock did not help (av171unl, av172unl,
+   above); locks by region of the address space are what is left, with less to win than
+   it looked.
 
 1. The submitting thread at 1080p: it works as long as a frame. Its pieces are each 5-10 %
    (refreshes, updates, the write watch, copies, the guards' lock), so the next step is
-   preparing two submissions at once where they touch no common host copy, or doing the
-   guards' protection changes without the lock held.
+   preparing two submissions at once where they touch no common host copy.
 2. The title's recording threads at 1080p: the descriptor tables `State::tables` makes
    for each draw, 30-50 µs a call and thousands a frame (made afresh in every list, the
    title's own mirrored slot by slot). Keeping fresh tables from one list to the next,
