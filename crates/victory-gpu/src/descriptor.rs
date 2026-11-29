@@ -1337,6 +1337,8 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // What threads remember of the table ([`VIEWS_SEEN`]) is of before.
+    VIEWS_FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1356,16 +1358,76 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
-    match generation >> KIND_SHIFT {
+    let kind = generation >> KIND_SHIFT;
+    if kind == CONSTANT {
+        return Some(constant_of(i, generation));
+    }
+    let quick = quick_views();
+    let forgotten = VIEWS_FORGOTTEN.load(std::sync::atomic::Ordering::SeqCst);
+    if quick && let Some(view) = view_seen(i, generation, forgotten) {
+        return Some(view);
+    }
+    let view = match kind {
         0 => {
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
-        CONSTANT => Some(constant_of(i, generation)),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
+    }?;
+    if quick {
+        // A shape is never changed: placed views stay what they are.
+        let stamp = if kind == PLACED { SEEN_ALWAYS } else { forgotten };
+        view_saw(i, generation, stamp, &view);
     }
+    Some(view)
+}
+
+/// How often entries of [`VIEWS`] were made stale (counted, under its lock,
+/// before their generations change).
+static VIEWS_FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The stamp of a view in [`VIEWS_SEEN`] that does not go stale.
+const SEEN_ALWAYS: u64 = 0;
+const SEEN_MOST: usize = 1024;
+
+thread_local! {
+    /// The views this thread found in [`VIEWS`] lately (record words, the
+    /// count of [`VIEWS_FORGOTTEN`] then, view): in a profile of the world
+    /// (run av162prof) the recording threads spent 9 % of their binding time
+    /// in `view_at`, most of it on the shared lock's count of readers.
+    static VIEWS_SEEN: std::cell::RefCell<Vec<Option<(u32, u32, u64, View)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`VIEWS_SEEN`] is kept (`VICTORY_QUICK_VIEWS=0`: not).
+fn quick_views() -> bool {
+    crate::toggled!("VICTORY_QUICK_VIEWS")
+}
+
+fn seen_at(i: u32, generation: u32) -> usize {
+    let key = (u64::from(generation) << 32 | u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (key >> 54) as usize % SEEN_MOST
+}
+
+/// The view this thread remembers for the record words, if it is still so.
+fn view_seen(i: u32, generation: u32, forgotten: u64) -> Option<View> {
+    VIEWS_SEEN.with(|seen| {
+        let seen = seen.borrow();
+        let (si, sg, stamp, view) = seen.get(seen_at(i, generation))?.as_ref()?;
+        (*si == i && *sg == generation && (*stamp == SEEN_ALWAYS || *stamp == forgotten)).then(|| view.clone())
+    })
+}
+
+/// Remembers the view found for the record words while `stamp` was the count.
+fn view_saw(i: u32, generation: u32, stamp: u64, view: &View) {
+    VIEWS_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.is_empty() {
+            seen.resize(SEEN_MOST, None);
+        }
+        seen[seen_at(i, generation)] = Some((i, generation, stamp, view.clone()));
+    });
 }
 
 /// The words of the record at `handle`, if they are a view's.

@@ -294,6 +294,23 @@ In the A/B (av163ql, 6 s phases) the steady world was the same with it and witho
 (medians 47.9-63.6 ms with it, 48.0-59.5 without), with no new faults.
 `VICTORY_QUICK_LOOSE=0` turns it off.
 
+### Slot holds taken only when they change, and views found remembered per thread (VICTORY_KEEP_REF and VICTORY_QUICK_VIEWS, on; runs av164keep and av165views, 2026-11-29)
+
+Two more of the shared lines that the av162prof profile showed under binding:
+
+- `HostHeap::keep`: every table slot filled took a COM hold of the buffer it shows and,
+  when the slot held that buffer already, gave it back. The holds of the same few buffers,
+  counted on by all eight recording threads, were 7 % of binding. `keep_ref` looks first
+  and takes a hold only for another resource (`VICTORY_KEEP_REF=0`: as before).
+- `view_at`: every slot read through a table took the read lock of the table of views,
+  9 % of binding. Each thread now remembers what it found, by record words, with a count
+  of how often entries were made stale (`forget`, under the lock, before the generations
+  change). Views of placed memory never go stale: their shapes are only ever added to
+  (`VICTORY_QUICK_VIEWS=0`: off).
+
+Neither changed the steady world beyond the noise: av164keep medians 50.2-60.9 ms with,
+50.9-54.6 without; av165views 51.2-53.7 with, 51.4-54.4 without. No faults.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
