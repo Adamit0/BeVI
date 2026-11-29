@@ -478,6 +478,38 @@ presents, in both) and by the card behind it (29-38 ms of its own work a frame).
 runs as long as the frame because the frame waits for it and it waits for the frame,
 not because one piece is too long.
 
+### Where the card's time goes, and the submitting thread on a core (runs av181rec to av185few, 2026-11-29)
+
+The frame recorder (`VICTORY_RECORD`) could not be used to look at one frame: the title
+stopped at the start of the capture, on a write to address 0 in the image library
+(av181rec). That is left for later.
+
+So the card was timed by list instead. With `VICTORY_CARD_LISTS=1` (diagnostics
+builds), a list of nothing but a timestamp goes ahead of each submission's lists and
+one behind each of them. A list's time is from the stamp before it to its own, and
+lists are named by the pipelines they bind (and those by the programs' names, logged
+once each). In the steady world (av182lists, av183names) the card worked about 32 ms
+a frame and stood idle about 20. That time is spread over many of the title's passes:
+the biggest list, the final gather of the screen probes, took 2.25 ms a frame; the
+lit materials 2.1; a heap defragmentation 1.8; ray budgeting and the irradiance
+cache 1.5; shadow masks 1.3. Our own compare of what shaders may write came first, at
+2.45 ms a frame, in 13 lists: 400-480 passes over 10,000-18,000 pieces of 64 KiB a
+frame, which is bound by the card's memory. Taking all of it away would win 2-3 ms of
+the card's time, not of the frame's, since the card already waits 20 ms a frame.
+
+The submitting thread was then timed on a core (av184core: its cycles by
+`QueryThreadCycleTime`, against the time it worked). In the steady world it worked
+46-57 ms a frame, 37-43 of them on a core. The other 10 ms or so it waited for its
+helpers, for locks, or for a core. The whole process used about 500 ms of processor
+time a frame, half of the 20 cores. Fewer helpers (`VICTORY_WIDE_FEW`, three
+threads; av185few, 6 s phases) were a little worse or even: the steady pairs were
+47.8 / 51.5, 49.5 / 52.1, 51.3 / 51.9, 57.8 / 56.7 and 66.0 / 62.3 ms, all threads and
+then three. So the helpers help a little, and crowded cores are not the wall.
+
+What that says: the card is not the wall, the submitting thread is. Of its work on a
+core, the refreshes of host copies are the biggest piece: 41-45 MB copied a frame in
+12-14 ms, while 85% of the refreshes are known beforehand to copy nothing.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -495,14 +527,14 @@ not because one piece is too long.
    preparing two submissions at once does not apply: consecutive submissions nearly
    always share host copies (av178probe). With joined parts on (as `play.ps1` has them),
    the sending thread adds nothing in the steady world (av180sendplay). What is left is
-   making each piece cheaper.
-   Right behind it is the card, at 25-40 ms of its own work a frame.
+   making each piece cheaper, the refreshes first (12-14 ms a frame on a core, 41-45 MB).
+   The card is not the wall: it works about 32 ms a frame and waits 20 (av183names).
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
-3. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-   after fxceless c36971b2; not measured here yet), and the passes that run for nothing
-   without rays.
+3. The card: our compare of what shaders may write (2.45 ms a frame, 10,000-18,000
+   pieces), and the passes that run for nothing without rays. Only once the card waits
+   less than it does now.
 4. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
    pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
 5. Outdoor flicker: suspected to be one bad indirect record that uses up its list's

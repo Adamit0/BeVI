@@ -621,6 +621,18 @@ fn hand_out(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     let walker = !builder && walks_structures(&shaders);
+    // With the card's time by list (`VICTORY_CARD_LISTS=1`), what the
+    // hashes there are named.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_CARD_LISTS").is_some_and(|v| v == "1") {
+        static NAMED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        for shader in &shaders {
+            if named.get_or_insert_with(Default::default).insert(shader.hash.clone()) {
+                tracing::info!(hash = %shader.hash, name = program_name(&shader.container).unwrap_or("?"), "a program's name");
+            }
+        }
+    }
     #[cfg(windows)]
     if walker {
         for shader in &shaders {

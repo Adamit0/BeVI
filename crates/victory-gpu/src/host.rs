@@ -2155,8 +2155,8 @@ fn rehash_runs() -> bool {
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// hashed, and compare passes after the lists and the pieces they hashed.
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
@@ -3743,6 +3743,8 @@ mod send;
 pub(crate) use send::{goes_as_words, words_under};
 mod sender;
 #[cfg(feature = "diagnostics")]
+mod cardlists;
+#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -4485,6 +4487,7 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        CARD_PASSES[3].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                     }
                     list.Close()?;
                     list.cast()
@@ -5722,6 +5725,10 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        #[cfg(feature = "diagnostics")]
+        if let Some(front) = self.card_list_front() {
+            lists.push(Some(front));
+        }
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -5729,6 +5736,13 @@ impl Host {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+            #[cfg(feature = "diagnostics")]
+            if cardlists::on() {
+                let name = cardlists::name(&list.pipelines.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some(behind) = self.card_list_behind(&name) {
+                    lists.push(Some(behind));
+                }
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -5775,6 +5789,10 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+            #[cfg(feature = "diagnostics")]
+            if let Some(behind) = self.card_list_behind("(ours: the compare of what shaders may write)") {
+                lists.push(Some(behind));
+            }
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
@@ -8802,15 +8820,17 @@ impl Meter {
         card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
+        #[cfg(feature = "diagnostics")]
+        cardlists::line(frames);
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [passes, pieces, compares, compared] = [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes over                      {compared:.0} pieces",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

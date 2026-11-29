@@ -525,6 +525,7 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let cycles = thread_cycles();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -589,7 +590,40 @@ impl Work for Job {
             }
         }
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[ON_CORE].fetch_add(thread_cycles().saturating_sub(cycles), Relaxed);
     }
+}
+
+/// The calling thread's processor cycles so far (counted at the processor's
+/// fixed rate, as its time-stamp counter).
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+    }
+    let mut cycles = 0;
+    // SAFETY: the pseudo handle of the calling thread; the out pointer is ours.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// The time-stamp counter's ticks per microsecond, measured once.
+fn cycles_per_us() -> f64 {
+    static RATE: OnceLock<f64> = OnceLock::new();
+    *RATE.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: a plain read of the counter.
+            let (t0, c0) = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() });
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: as above.
+            let c1 = unsafe { std::arch::x86_64::_rdtsc() };
+            (c1 - c0) as f64 / t0.elapsed().as_micros().max(1) as f64
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        1.0
+    })
 }
 
 static LANE: Lane<Job> = Lane::new();
@@ -603,7 +637,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -616,6 +650,8 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// The processor cycles that thread ran while it worked ([`thread_cycles`]).
+const ON_CORE: usize = 11;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -848,7 +884,7 @@ pub(super) fn line(frames: f64) {
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
-         when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
+         when one was added (at most {:.0}); that thread worked {:.1} ms ({:.1} of them on a core); threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
         s[RUNS] / frames,
@@ -856,6 +892,7 @@ pub(super) fn line(frames: f64) {
         s[DEPTH] / s[RUNS].max(1.0),
         s[DEEPEST],
         ms(BUSY),
+        s[ON_CORE] / cycles_per_us() / 1000.0 / frames,
         ms(ROOM),
         ms(AT_PRESENT),
         ms(DRAINING),
