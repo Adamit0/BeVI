@@ -449,8 +449,34 @@ for the later ones reads what the earlier ones write. Copies shared by both are 
 for it. In the A/B (av177join, 6 s phases) the steady medians were 49.3-53.7 ms with it
 (51.0 on average) and 49.7-53.4 without (52.0). The submitting thread worked about
 2 ms less. The long frames of the earlier runs did not come back: the streaming phases
-were 99-148 ms with it, 116-137 without. It stays off for now: it is worth about as
-much as `VICTORY_SEND_THREAD`, and the two together are untried.
+were 99-148 ms with it, 116-137 without. It is off in the program, and
+`scripts/play.ps1` turns it on (`VICTORY_JOIN_PARTS=8`, with `VICTORY_THIN=1`), as
+before. The measuring script does too, so the runs above are of the real setup.
+
+### Joined parts and the sending thread together (runs av179both and av180sendplay, 2026-11-29)
+
+The four ways (av179both, 6 s phases, `VICTORY_JOIN_PARTS` and `VICTORY_SEND_THREAD` by
+A/B) did not split apart in the steady world. The medians were 53.7-56.4 ms with
+neither, 49.6-51.2 with joined parts alone (what `play.ps1` does), 50.8-54.7 with the
+sending thread alone, and 53.2-54.2 with both. Both together were best in one
+streaming phase (50.1 against 76.2 for joined parts alone) and worst in another (91.3
+against 67.9).
+
+So the sending thread was measured alone on top of joined parts (av180sendplay, 6 s
+phases, eleven of each). The four steady pairs were 49.7 / 49.5, 48.4 / 50.4,
+51.0 / 49.8 and 54.4 / 53.3 ms, without it and then with it. The sending thread took
+5.6-8.0 ms a frame off the submitting thread, but that thread still worked as much as
+before (45.6-48.1 ms without, 46.4-48.4 with), and the title waited for it at presents
+as long. In streaming, the frames got shorter phase after phase whatever the switch,
+since the world was still loading. Against the mean of the phases on either side,
+with it was 2-18 ms better in three phases and even in three. It stays off: nothing
+in the steady world, and another 6-7 ms of a core a frame.
+
+Why the submitting thread does not get faster: what the sending thread takes off it
+comes back as waiting. The thread is held by the title's pace (17-19 ms a frame at
+presents, in both) and by the card behind it (31-38 ms of its own work a frame). It
+runs as long as the frame because the frame waits for it and it waits for the frame,
+not because one piece is too long.
 
 ## What is next
 
@@ -467,8 +493,9 @@ much as `VICTORY_SEND_THREAD`, and the two together are untried.
    waits for it at presents (av174span, above). Its pieces are each 5-20% (refreshes,
    copies in the card's memory, the write watch, the title's bytes under flights). So
    preparing two submissions at once does not apply: consecutive submissions nearly
-   always share host copies (av178probe). What is left is making each piece cheaper,
-   or `VICTORY_JOIN_PARTS` and `VICTORY_SEND_THREAD` together (about 2 ms each alone).
+   always share host copies (av178probe). With joined parts on (as `play.ps1` has them),
+   the sending thread adds nothing in the steady world (av180sendplay). What is left is
+   making each piece cheaper.
    Right behind it is the card, at 25-40 ms of its own work a frame.
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
