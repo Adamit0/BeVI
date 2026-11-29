@@ -30,7 +30,7 @@ What is known to be wrong:
 - Rooms with little direct light are darker without `-RayTracing` (the stand-in for
   its indirect light sees only what is on screen: no sky through a window behind the
   camera); night rooms stay nearly black.
-- Memory: the world takes 26-27 GB of the PC's memory; with 32 GB little is left
+- Memory: the world takes 25-26 GB of the PC's memory; with 32 GB little is left
   and the title waits on the disk more (textures late, loading mid-scene).
 - Some faces in cutscenes (the woman with sunglasses) look speckled.
 - Two of the console's ways to make pipelines from compiled programs (device
@@ -106,7 +106,10 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
   submission (`VICTORY_BACK_HOSTS_LATE`, 2026-11-29). That is about 350 fewer host
   lists, 0.5 GB less heap and 0.9 GB less private memory in the world. A list's prelude
   (the transitions run before it) records into the list's own allocator
-  (`VICTORY_PRELUDE_SHARED`): 0.7 GB less of the driver's heap.
+  (`VICTORY_PRELUDE_SHARED`): 0.7 GB less of the driver's heap. A list that ran goes
+  back to the idle ones after 8 settled flights instead of 64, and what it named is still
+  kept the 64 (`VICTORY_LIST_LAG`): 650 fewer host lists, 0.6 GB less heap and about
+  1 GB less private memory.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put

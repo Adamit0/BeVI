@@ -307,7 +307,7 @@ pub(crate) fn give_host(this: This) {
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
-fn pools() -> bool {
+pub(crate) fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
@@ -365,6 +365,37 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             idle.1 += bytes;
         }
     }
+}
+
+/// What a submitted list held, kept after its host list went back to the
+/// pool early (`crate::host`'s `list_lag`) until the bury lag is over.
+#[cfg(windows)]
+pub(crate) struct Held {
+    _uploads: Vec<Upload>,
+    _state: crate::draw::State,
+    _kept: crate::host::Kept,
+}
+
+/// [`recycle`] with what the lists held kept: each host list is reset and
+/// kept for [`fresh_list`] (a list that did not run, or one the pool has no
+/// room for, is let go), and what it named is handed back.
+#[cfg(windows)]
+pub(crate) fn recycle_early(lists: Vec<Detached>, ran: &[usize]) -> Vec<Held> {
+    let mut held = Vec::with_capacity(lists.len());
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        let kept = host.reset_keeping();
+        held.push(Held { _uploads, _state, _kept: kept });
+        if !ran.contains(&i) {
+            continue;
+        }
+        let bytes = host.scratch_kept();
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes));
+            idle.1 += bytes;
+        }
+    }
+    held
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut

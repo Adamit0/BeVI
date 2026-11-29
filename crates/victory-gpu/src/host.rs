@@ -2761,6 +2761,10 @@ struct Line {
     /// submission lock ([`land`]: a settle may run under a caller's own
     /// locks).
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    /// What the host lists of settled flights held when they were reset
+    /// before the bury lag was over ([`list_lag`]), by flight, kept until it
+    /// is.
+    held: std::collections::VecDeque<Vec<crate::list::Held>>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -2780,6 +2784,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     settling: false,
     poke: false,
     landed: Vec::new(),
+    held: std::collections::VecDeque::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
 });
@@ -3349,18 +3354,73 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// For the memory line: host lists in flights not settled yet, and in
+/// settled flights waiting out [`bury_lag`] (flights, lists).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lists_in_line() -> [usize; 3] {
+    let line = line();
+    let flying: usize = line.line.iter().map(|l| if let Late::Run(f) = l { f.lists.len() } else { 0 }).sum();
+    [flying, line.landed.len(), line.landed.iter().map(|(lists, _)| lists.len()).sum()]
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    let lag = bury_lag() as usize;
+    let early = list_lag().min(lag);
+    if early < lag && crate::list::pools() {
+        // The lists go back to the pool after `early` flights; what they
+        // held after `lag`, as before.
+        let landed: Vec<_> = {
+            let mut line = line();
+            let n = line.landed.len().saturating_sub(early);
+            line.landed.drain(..n).collect()
+        };
+        let held: Vec<_> = landed.into_iter().map(|(lists, order)| crate::list::recycle_early(lists, &order)).collect();
+        let gone: Vec<_> = {
+            let mut line = line();
+            line.held.extend(held);
+            let n = line.held.len().saturating_sub(lag - early);
+            line.held.drain(..n).collect()
+        };
+        drop(gone);
+        return;
+    }
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(lag);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
 }
+
+/// After how many settled flights a host list that ran is reset and goes
+/// back to the pool (`VICTORY_LIST_LAG=<n>`, 8; `=64`, the bury lag, as
+/// before). What it held (upload memory, host copies, textures, scratch
+/// chunks, descriptor slots) is kept until the bury lag is over all the
+/// same ([`crate::list::Held`]): only its command allocator and list are
+/// used again sooner. In the world 770 host lists waited out the bury lag,
+/// some 12 a flight (av212line), each keeping the memory its allocator took.
+fn list_lag() -> usize {
+    static LAG: OnceLock<usize> = OnceLock::new();
+    *LAG.get_or_init(|| std::env::var("VICTORY_LIST_LAG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+}
+
+/// What a host list held when it was reset early ([`list_lag`]), kept
+/// until the bury lag is over. Its scratch chunks go back to the spare ones
+/// then (`Scratch`'s drop).
+pub(crate) struct Kept {
+    _deferred: Deferred,
+    _states: States,
+    _twins: std::collections::HashMap<usize, TwinUse>,
+    _scratch: Option<Scratch>,
+}
+
+// SAFETY: D3D12 objects (free-threaded) and persistent mappings, touched by
+// nobody until dropped.
+unsafe impl Send for Kept {}
 
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
@@ -6516,6 +6576,47 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    /// [`HostList::reset`], what the list held moved out instead of let go
+    /// ([`list_lag`]).
+    pub(crate) fn reset_keeping(&self) -> Kept {
+        self.changed_something();
+        let _resetting = crate::timeline::span("resetting a host list");
+        self._alive.used();
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let deferred = std::mem::take(&mut *self.deferred());
+        let states = std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner()));
+        let twins = std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner()));
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let scratch = {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (scratch.current, scratch.used) = (0, 0);
+            scratch_pool().then(|| Scratch {
+                chunks: std::mem::take(&mut scratch.chunks),
+                current: 0,
+                used: 0,
+            })
+        };
+        // SAFETY: the list is not executing.
+        let reset = unsafe {
+            self.allocator
+                .Reset()
+                .and_then(|()| self.list.Reset(&self.allocator, None))
+        };
+        if let Err(e) = reset {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+        Kept {
+            _deferred: deferred,
+            _states: states,
+            _twins: twins,
+            _scratch: scratch,
+        }
+    }
+
     pub(crate) fn reset(&self) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]

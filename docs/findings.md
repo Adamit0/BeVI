@@ -714,11 +714,37 @@ In av211pre, in the world, against av208late:
 and its phases fell in the loading. The world now arrives 140-150 s into a run against
 117-128 s before av209idle, with or without the change.
 
+The memory log now also says where the lists that are not idle or held by the translating
+threads are (av212line). Of about 1,800 host lists, 0-80 were in flights not settled. 720-830
+were in the 64 settled flights waiting out the bury lag, some 12 a flight. They had run. They
+waited only so that nothing they named (upload memory, host copies, textures, scratch
+chunks) was let go before the bury lag was over. The bury lag came after device losses
+(a0b4909d).
+
+Now a list that ran is reset after 8 settled flights and goes back to the idle ones
+(`VICTORY_LIST_LAG=<n>`; `=64` as before). What it named is moved out of it at the reset and
+kept until the 64 flights are over, as before (`list::Held`, `host::Kept`). Only its command
+allocator and list are used again sooner.
+
+In the world, against a run with `VICTORY_LIST_LAG=64` on the same build (av214lag64):
+
+| | av214lag64 | av213lag |
+| --- | --- | --- |
+| Host lists alive | 1,777 | 1,115 |
+| Process heap (MB) | 3,862 | 3,273 |
+| Private (GB) | 26.1-27.0 | 25.3-25.6 |
+| Frame medians, first world phases (ms) | 49-67 | 55-67 |
+| Lists reset a frame (ms) | 22.9 | 6.3-7.1 |
+
+No device was lost. Both runs were slower than av212line late in the world: the PC had
+2 GB less free from the start (21.4 GB against 23.4 GB), and both ended with about 1 GB
+free. The frame medians late in the world, 94-180 ms, came out the same either way.
+
 The memory still in reach:
 
-- The heap's 2.9 GB that is the runtime's and the driver's. The lists alone are some 3,300
-  list objects of 228 KB each, privately.
-- About 900 host lists in flight or waiting out the bury lag.
+- The heap's 2.3 GB that is the runtime's and the driver's.
+- About 930 host lists held by the translating threads' lists (200-330 of them unused) and
+  some 300 idle ones.
 - The 5.2 GB shared with the card.
 
 ## What is next
