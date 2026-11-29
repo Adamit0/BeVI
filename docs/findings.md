@@ -510,6 +510,38 @@ What that says: the card is not the wall, the submitting thread is. Of its work 
 core, the refreshes of host copies are the biggest piece: 41-45 MB copied a frame in
 12-14 ms, while 85% of the refreshes are known beforehand to copy nothing.
 
+### The refreshes ahead of the steps, and more threads for them (runs av186front to av191eight, 2026-11-29)
+
+A count of the refreshes a submission does ahead of its steps (av186front, steady world,
+per frame) gave this. Finding the spans to refresh took 4.5-6 ms on the submitting
+thread alone. Spreading the work over the threads took 12-16 ms as it went. Summed over
+the threads, that was 30-43 ms for some 900 copies that copied something, 10-12 ms for
+about 350 textures, and 7-8 ms for the 6,500 copies found to copy nothing.
+
+The finding went over 15,000-23,000 of the lists' steps a frame (av187steps), about
+100 ns each, and then joined them by copy. Each list now gets what its steps are to the
+refreshes when it closes, on the title's recording thread: per copy, the range its
+refreshes cover before the list gives it to shaders, and whether it does. The
+submitting thread joins those instead (`VICTORY_FRONT_LISTS`, on; `=0` goes over the
+steps as before). In the A/B (av188flists) it went over 5,300-6,400 copies a frame
+instead of 10,000-12,000 steps, and its finding took 0.5-0.9 ms less. The frames did
+not change beyond the noise.
+
+The work spread over the threads is mostly waiting: the guards' lock was waited for
+about 50 ms a frame summed over the threads. Even so, more threads help a little. With
+`VICTORY_WIDE_THREADS` (kept threads, the submitting thread besides) set to 8 against
+the 5 of before, by A/B in the same run:
+
+| Run | Steady medians, 8 threads | 5 threads |
+| --- | --- | --- |
+| av189many | 49.0-53.4 ms (51.0 on average) | 48.7-56.1 (52.5) |
+| av191eight | 51.6-62.4 (55.0) | 52.6-81.2 (62.2) |
+
+With 8 the submitting thread worked 2-4 ms a frame less. With 11 (av190eleven) the
+frames were longer than with 5 in four pairs of six: there are 8 fast cores, and the
+title's threads want them too. The default is now two fifths of the logical processors,
+2 to 8 (8 here, where it was a quarter, 2 to 6).
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the

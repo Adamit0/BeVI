@@ -2359,6 +2359,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What `copies` is to the refreshes ahead of a submission's steps,
+    /// found when the list closed ([`front_lists`]).
+    front: Option<FrontList>,
 }
 
 impl Deferred {
@@ -6377,6 +6380,10 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        if refresh_front() {
+            let mut deferred = self.deferred();
+            deferred.front = Some(FrontList::of(&deferred.copies));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7566,6 +7573,16 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, of the refreshes ahead of a submission's
+/// steps ([`Batch::refresh_front`]), nanoseconds: finding the spans, telling
+/// those known to copy nothing (when few), asking the write watch ahead,
+/// the spread work (as it took), and letting the asking go; summed over the
+/// threads: the textures' refreshes, the copies' refreshes, and telling
+/// those known to copy nothing (when many, or before a refresh). Then
+/// counts: textures, copies refreshed, and flushes of many.
+#[cfg(feature = "diagnostics")]
+static FRONT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7585,6 +7602,12 @@ impl Split {
     fn part(&self, i: usize) {
         let now = std::time::Instant::now();
         SPLIT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// As [`Split::part`], into [`FRONT`].
+    fn front(&self, i: usize) {
+        let now = std::time::Instant::now();
+        FRONT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -7627,6 +7650,26 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+    );
+    let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "the refreshes ahead of the steps per frame: {:.1} ms finding the spans, {:.1} telling those known to copy nothing, {:.1} \
+         asking the write watch ahead, {:.1} spread over threads, {:.1} letting the asking go; on all threads {:.1} ms for {:.0} \
+         textures, {:.1} for {:.0} copies refreshed, {:.1} telling those known to copy nothing; {:.1} flushes of many; of the \
+         finding {:.1} ms going over {:.0} steps (or the lists' copies, VICTORY_FRONT_LISTS)",
+        r[0] / 1e6,
+        r[1] / 1e6,
+        r[2] / 1e6,
+        r[3] / 1e6,
+        r[4] / 1e6,
+        r[5] / 1e6,
+        r[8],
+        r[6] / 1e6,
+        r[9],
+        r[7] / 1e6,
+        r[11],
+        r[12] / 1e6,
+        r[10],
     );
     let w: Vec<f64> = sender::STATS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -7827,6 +7870,73 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
     }
     spans.retain(|s| s.1 < s.2);
     spans
+}
+
+/// A copy, and the range (from, to) refreshed of it ahead of a submission's
+/// steps.
+type FrontSpan = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
+
+/// A copy of a [`FrontList`]: the range (from, to; empty for none) its
+/// refreshes cover before the list first gives it to shaders, and whether
+/// it does.
+type FrontCopy = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool);
+
+/// What a list's steps are to the refreshes ahead of a submission's steps
+/// ([`Batch::refresh_front`]), as [`front_spans`] would take them: the
+/// copies in the order first met, the textures the list brings up to date,
+/// and how many steps there were. A submission went over some 1,300 steps
+/// of its lists for this, on the submitting thread (run av187steps: 3-4 ms
+/// a frame).
+struct FrontList {
+    copies: Vec<FrontCopy>,
+    textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    steps: usize,
+}
+
+impl FrontList {
+    fn of(steps: &[Step]) -> FrontList {
+        let mut at: ByCopy<usize> = ByCopy::default();
+        let mut copies: Vec<FrontCopy> = Vec::new();
+        let mut textures = Vec::new();
+        let mut last = usize::MAX;
+        let mut index = |copies: &mut Vec<FrontCopy>, shadow: &std::sync::Arc<crate::shadow::Shadow>| {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            // (Most come several times on end.)
+            if copies.get(last).is_some_and(|c| std::sync::Arc::as_ptr(&c.0) as usize == key) {
+                return last;
+            }
+            last = *at.entry(key).or_insert_with(|| {
+                copies.push((shadow.clone(), usize::MAX, 0, false));
+                copies.len() - 1
+            });
+            last
+        };
+        for step in steps {
+            match step {
+                Step::Refresh(shadow, from, len) => {
+                    let i = index(&mut copies, shadow);
+                    let copy = &mut copies[i];
+                    if !copy.3 {
+                        (copy.1, copy.2) = (copy.1.min(*from), copy.2.max(*from + *len));
+                    }
+                }
+                Step::GpuWrite(shadow, ..) => {
+                    let i = index(&mut copies, shadow);
+                    copies[i].3 = true;
+                }
+                Step::Texture(staging) => textures.push(staging.clone()),
+                _ => {}
+            }
+        }
+        FrontList { copies, textures, steps: steps.len() }
+    }
+}
+
+/// Whether [`Batch::refresh_front`] takes what each list's steps are to it
+/// from when the list closed ([`FrontList`]; `VICTORY_FRONT_LISTS=0`: from
+/// the steps, at each submission).
+fn front_lists() -> bool {
+    crate::toggled!("VICTORY_FRONT_LISTS")
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -8044,9 +8154,9 @@ impl Batch {
         self.textures.clear();
     }
 
-    /// Before the steps of `runs` ([`refresh_front`]), a new part of the
-    /// submission beginning at each of `parts`.
-    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+    /// For [`Batch::refresh_front`]: the spans and the textures due, from
+    /// the lists' steps.
+    fn front_from_steps(&mut self, runs: &[&HostList], parts: &[usize]) -> (Vec<FrontSpan>, Vec<std::sync::Arc<crate::texture::Staging>>) {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut due = Vec::new();
         let mut touches = Vec::new();
@@ -8075,10 +8185,74 @@ impl Batch {
                 }
             }
         }
-        let spans: Vec<_> = front_spans(touches.into_iter())
+        #[cfg(feature = "diagnostics")]
+        FRONT[10].fetch_add(touches.len() as u64, Ordering::Relaxed);
+        let spans = front_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        (spans, due)
+    }
+
+    /// [`Batch::front_from_steps`] from what each list's steps are to it,
+    /// found when the list closed ([`FrontList`]); found here for a list
+    /// whose steps changed since.
+    fn front_from_lists(&mut self, runs: &[&HostList], parts: &[usize]) -> (Vec<FrontSpan>, Vec<std::sync::Arc<crate::texture::Staging>>) {
+        let mut at: ByCopy<usize> = ByCopy::default();
+        let mut spans: Vec<FrontSpan> = Vec::new();
+        // The part that last gave each copy to shaders (0: none).
+        let mut given: Vec<u32> = Vec::new();
+        let mut due = Vec::new();
+        let mut part = 1;
+        for (n, list) in runs.iter().enumerate() {
+            if parts.contains(&n) {
+                part += 1;
+            }
+            let deferred = list.deferred();
+            let found;
+            let front = match &deferred.front {
+                Some(front) if front.steps == deferred.copies.len() => front,
+                _ => {
+                    found = FrontList::of(&deferred.copies);
+                    &found
+                }
+            };
+            #[cfg(feature = "diagnostics")]
+            FRONT[10].fetch_add(front.copies.len() as u64, Ordering::Relaxed);
+            for (shadow, from, to, written) in &front.copies {
+                let i = *at.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                    spans.push((shadow.clone(), usize::MAX, 0));
+                    given.push(0);
+                    spans.len() - 1
+                });
+                if given[i] != part && from < to {
+                    let span = &mut spans[i];
+                    (span.1, span.2) = (span.1.min(*from), span.2.max(*to));
+                }
+                if *written {
+                    given[i] = part;
+                }
+            }
+            if wide_textures() {
+                for staging in &front.textures {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                }
+            }
+        }
+        spans.retain(|s| s.1 < s.2);
+        (spans, due)
+    }
+
+    /// Before the steps of `runs` ([`refresh_front`]), a new part of the
+    /// submission beginning at each of `parts`.
+    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let front = Split::begin();
+        let (spans, due) = if front_lists() { self.front_from_lists(runs, parts) } else { self.front_from_steps(runs, parts) };
+        #[cfg(feature = "diagnostics")]
+        front.front(12);
         self.front = true;
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
@@ -8096,6 +8270,11 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let many = spans.len() > FEW;
+        #[cfg(feature = "diagnostics")]
+        {
+            front.front(0);
+            FRONT[11].fetch_add(u64::from(many), Ordering::Relaxed);
+        }
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
@@ -8103,30 +8282,56 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        front.front(1);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
+        {
+            front.front(2);
+            FRONT[8].fetch_add(due.len() as u64, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
+                #[cfg(feature = "diagnostics")]
+                FRONT[5].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return;
             };
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    FRONT[7].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 return;
             }
+            #[cfg(feature = "diagnostics")]
+            let asked = began.elapsed().as_nanos() as u64;
             Self::update(shadow, *from, *to);
+            #[cfg(feature = "diagnostics")]
+            {
+                FRONT[7].fetch_add(asked, Ordering::Relaxed);
+                FRONT[6].fetch_add(began.elapsed().as_nanos() as u64 - asked, Ordering::Relaxed);
+                FRONT[9].fetch_add(1, Ordering::Relaxed);
+            }
         });
+        #[cfg(feature = "diagnostics")]
+        front.front(3);
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        front.front(4);
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();

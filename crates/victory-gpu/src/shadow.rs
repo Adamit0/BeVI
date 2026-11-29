@@ -1519,9 +1519,22 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: two fifths of the processors,
+/// 2 to 8 (`VICTORY_WIDE_THREADS=<n>`: that many, 1 to 16). A quarter, 2 to
+/// 6, until runs av189many and av191eight: on 20 processors 8 threads made
+/// the steady frame 1.5-7 ms shorter than 5, and 11 made it longer.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or_else(default_wide_threads, |n| n.clamp(1, 16))
+    })
+}
+
+fn default_wide_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get() * 2 / 5).clamp(2, 8)
 }
 
 fn workers() -> &'static Workers {
@@ -1624,6 +1637,12 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_WIDE_FEW") == Some(true) {
         threads = threads.min(3);
+    }
+    // Diagnostics: as many as without `VICTORY_WIDE_THREADS`, while the
+    // title runs (`crate::ab`), to weigh more of them against those.
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_WIDE_AS_ALWAYS") == Some(true) {
+        threads = threads.min(default_wide_threads() + 1);
     }
     let jobs = (0..threads)
         .map(|_| {
