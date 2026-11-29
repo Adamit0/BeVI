@@ -311,6 +311,18 @@ Two more of the shared lines that the av162prof profile showed under binding:
 Neither changed the steady world beyond the noise: av164keep medians 50.2-60.9 ms with,
 50.9-54.6 without; av165views 51.2-53.7 with, 51.4-54.4 without. No faults.
 
+### The title's page-mapping copies, again (runs av166prof, av167same, av168cps and av169later, 2026-11-29)
+
+In the av166prof profile the title's thread that renders was busy 79 % of the time, 18 %
+in its page-mapping copies (`CopyPageMappingsBatchX` to `xmem::map_alias`): an unmap and
+a map of a 64 KB view for each page, in the queue of the address space's lock. What the
+copies are, counted in av168cps: 3,500 pages a second in the world, 1.6 pages a range,
+no page following the one before it in its section (so no run to map as one view), and
+all destinations single-page views. Leaving alone a page that already shows what it is
+asked to (av167same): 74 pages of 258,000, so dropped. The copies on a thread of ours
+(`VICTORY_MAP_LATER=1`, av169later) again: steady medians 54.6 ms with it against 54.3
+without, and the title's work per frame longer, so it stays off.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the

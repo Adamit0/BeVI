@@ -98,6 +98,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **Textures streaming in do not hold up the other recording threads**: a texture's
   staging buffer is made and zeroed outside the lock of the table of them
   (`VICTORY_STAGING_OUTSIDE`, 2026-11-29); recording threads waited up to 74 ms behind it.
+- **Recording threads share fewer contended locks**: each remembers the loose windows and
+  descriptor views it found, and table slots take a COM hold only when their resource
+  changes (`VICTORY_QUICK_LOOSE`, `VICTORY_QUICK_VIEWS`, `VICTORY_KEEP_REF`, 2026-11-29).
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put
