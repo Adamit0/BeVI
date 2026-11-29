@@ -277,6 +277,23 @@ without it: medians 40.0-52.3 ms with it, 46.8-62.9 without. Streaming phases we
 shorter with it in four of five pairs. `VICTORY_STAGING_OUTSIDE=0` puts it back under
 the lock.
 
+### Each recording thread remembers the loose windows it was given (VICTORY_QUICK_LOOSE, on; runs av162prof and av163ql, 2026-11-29)
+
+A profile of the world (av162prof, 3 ms samples from 200 to 280 s) put 13 % of the
+recording threads' binding time in waits for a contended read lock, a third of it the
+table of loose windows (`shadow::loose`). Nearly every ask finds its window there, but
+eight threads that each take the read lock draw after draw all write its count of readers.
+
+Now each thread remembers the windows it was given, with a count of how often one was let
+go from the table. A remembered window is used while the count is the same, so the lock
+is only taken for a new window or after windows were let go. The ones who let windows go
+(the idle sweep, a window taken in place) count before they look at what to let go, and
+the sweep looks again after counting. Read-only users of the table take its read lock.
+
+In the A/B (av163ql, 6 s phases) the steady world was the same with it and without it
+(medians 47.9-63.6 ms with it, 48.0-59.5 without), with no new faults.
+`VICTORY_QUICK_LOOSE=0` turns it off.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
