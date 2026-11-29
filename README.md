@@ -111,6 +111,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
   kept the 64 (`VICTORY_LIST_LAG`): 650 fewer host lists, 0.6 GB less heap and about
   1 GB less private memory. A title list closed with nothing recorded in it gets no host
   list (`VICTORY_THIN_EMPTY`): 420 fewer host lists, 0.2 GB less heap.
+- Copies of title memory read outside buffers (windows) are cut on a 1 MiB grid, and a
+  root view's window starts at the view (`VICTORY_WINDOW_KB`, `VICTORY_WINDOW_TAILS`):
+  0.6 GB less of host copies, 0.95 GB less memory shared with the card.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put

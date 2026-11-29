@@ -629,7 +629,7 @@ The memory map of av206mem, in the world (MB committed, in memory):
 
 | Kind | Committed | In memory |
 | --- | --- | --- |
-| Mappings at host addresses with no file (the buffers shared with the card) | 7,233 | 5,160 |
+| Mappings at host addresses with no file (our views of the title's page sections, below) | 7,233 | 5,160 |
 | Process heap segments | 5,071 | 4,851 |
 | Views of the title's pages | 5,193 | 3,141 |
 | Write-combined | 12,688 | 2,972 |
@@ -771,7 +771,50 @@ The memory still in reach:
 
 - The heap's 2.0 GB that is the runtime's and the driver's.
 - 120-300 idle host lists and some 100 held by recordings, against 1,800 before av208late.
-- The 5.2 GB shared with the card.
+- The memory shared with the card (below).
+
+### The PC's memory shared with the card: finer windows (runs av218inplace to av221grid256, 2026-11-29)
+
+The 7.2 GB of mappings with no file at host addresses are not the buffers shared with the
+card. They are our views of the title's page sections, each whole (`inplace::beside`):
+710 MB, 185 MB and 6,236 MB, made at the start. They show the title's own pages, which are
+there anyway, so they are no memory of ours.
+
+What is ours is what the memory counters call shared with the card, in use: 6.6 GB in
+av217empty. Of that, host copies of title memory were 4.0 GB, and 3.1 GB of those were
+windows outside buffers.
+
+Title memory read in place, with no host copy (`VICTORY_INPLACE=1`, av218inplace, not
+kept), took only 79 windows of 372 MB. The others are in view memory. The census
+(`VICTORY_INPLACE_PROBE=1`, av219census) says why. Of the windows' 3,568 MB, 2,484 MB
+have unmapped pages and 176 MB are scattered pages. The title shows its pool 64 KiB at a
+time: 120,033 of its 120,039 views are one page. A placed buffer can stand only over one
+run of a section, and tile mappings into such a heap remove the device. So view memory stays
+copied.
+
+Windows are cut on a 4 MiB grid, and of their 3,084 MB only 1,982 MB were ever copied. Two
+switches already existed for that, never measured in the world. `VICTORY_WINDOW_KB` cuts
+the windows of asks with a length on a finer grid. `VICTORY_WINDOW_TAILS` starts the window
+of an ask without a length (a root view, 2,248 MB of them) at the ask, not at the 4 MiB
+line below it.
+
+In the world, against av217empty:
+
+| | av217empty (4 MiB) | av220tails (1 MiB, tails) | av221grid256 (256 KiB, tails) |
+| --- | --- | --- | --- |
+| Windows outside buffers | 735, 3,084 MB | 1,624, 2,502 MB | 3,355, 2,172 MB |
+| Host copies of title memory (MB) | 4,005 | 3,422 | 3,092 |
+| Shared with the card, in use (MB) | 6,630 | 5,674 | 5,633 |
+| Private (GB) | 25.7 | 24.9 | 24.6 |
+| Frame medians, late world phases (ms) | 84-102 | 51-86 | 67-111 |
+
+The frames came out right. On 256 KiB the memory shared with the card went down no further
+and there were twice the windows. Now both are on by default, on 1 MiB
+(`VICTORY_WINDOW_KB=4096` and `VICTORY_WINDOW_TAILS=0`: as before).
+
+On finer windows the driver's private blocks of 32 MB grew from 44 (1,320 MB) to 138
+(2,878 MB). Smaller shared buffers are carved out of those blocks rather than given
+mappings of their own, so part of what left the mappings shows up there.
 
 ## What is next
 
