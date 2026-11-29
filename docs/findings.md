@@ -375,6 +375,18 @@ In both runs the steady world was the same or slightly slower with it.
 Taking the lock once more per run costs more waits than the shorter holds save. The
 guards' lock is not what holds the frame. The code is not kept.
 
+### What the descriptor tables weigh on the frame: little (run av173slow, 2026-11-29)
+
+A temporary switch made `State::tables` cost twice as much: after each call, the
+recording thread spun for as long as the call had taken. In the A/B (6 s phases, 1080p)
+the steady world went from 51.6 ms to 54.6 ms, the medians of phases 23-34 with one
+outlier left out. The streaming phases moved by 0-30 ms either way, which is within
+their noise. Making the tables cost nothing would so save about 3 ms a frame. Keeping
+fresh tables from one list to the next would save perhaps half of that, and their
+constant data is the list's own (copied at its submission). The profile agrees
+(av166prof): the submitting thread does not wait for the recording threads. Its waits
+are for flights, for the heaps' records and for the wide threads.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -389,10 +401,8 @@ guards' lock is not what holds the frame. The code is not kept.
 1. The submitting thread at 1080p: it works as long as a frame. Its pieces are each 5-10 %
    (refreshes, updates, the write watch, copies, the guards' lock), so the next step is
    preparing two submissions at once where they touch no common host copy.
-2. The title's recording threads at 1080p: the descriptor tables `State::tables` makes
-   for each draw, 30-50 µs a call and thousands a frame (made afresh in every list, the
-   title's own mirrored slot by slot). Keeping fresh tables from one list to the next,
-   while their records and views are unchanged, would save most of it. Then the
+2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
+   frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
 3. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2; not measured here yet), and the passes that run for nothing
