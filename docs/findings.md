@@ -387,6 +387,48 @@ constant data is the list's own (copied at its submission). The profile agrees
 (av166prof): the submitting thread does not wait for the recording threads. Its waits
 are for flights, for the heaps' records and for the wide threads.
 
+### What holds the frame at 1080p, by the card's own stamps (runs av174span, av175send and av176send, 2026-11-29)
+
+With `VICTORY_CARD_SPANS=1` the card stamps the start and end of each submission. In the
+steady world of av174span (frames of 43-45 ms) it worked 25-32 ms a frame. It stood
+13-17 ms between submissions, nearly all of it while the submitting thread prepared the
+next one. (The frame line's clock, which counts the system's hand-over too, said 70%
+busy.) Our submitting thread (`victory-submit`) worked 42 ms a frame. The title's
+threads waited 26 ms a frame at presents for it: with one frame allowed in the line,
+the title needs about 18 ms of its own. So the submitting thread is the wall, with the
+card behind it. Here is what that thread did in a frame:
+
+| Part of the submitting thread's frame | ms |
+| --- | --- |
+| The lists' steps | 20 |
+| ... of which refreshes | 11 |
+| ... of which copies and fills | 3 |
+| Copies in the card's memory | 7 |
+| Asking the write watch | 5 |
+| The title's bytes under flights' shader writes | 3.5 |
+| Planning steps done on the card | 2.5 |
+| Sending the lists | 2 |
+
+In av166prof's samples the same thread's busy time went to these. Its waits are not
+counted.
+
+| In av166prof | Share of busy time |
+| --- | --- |
+| Refreshes on the wide threads (`shadow::wide`), its own part | 21% |
+| The write watch (`ask_ahead`, `kernel_written`) | 12% |
+| The title's bytes under flights' writes (`stale_under_flights`) | 7.6% |
+| Steps (`take_steps`) | 6% |
+| The driver | 6% |
+
+`VICTORY_SEND_THREAD` moves 5-10 ms of that thread's work to another thread. Its A/B
+was tried again now that the submitting thread is the wall. In av175send the steady
+medians were 4.6 ms shorter with it on average. In av176send, where the card worked
+35-40 ms a frame against 21-27 before, they were 1.2 ms longer. The submitting thread
+worked about 2 ms less with it in both. It stays off.
+
+For 30 frames a second both have to come down to 33 ms: the submitting thread from
+42-50 ms, and the card from 25-40 ms. The card's work grows with the scene.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -398,9 +440,12 @@ are for flights, for the heaps' records and for the wide threads.
    above); locks by region of the address space are what is left, with less to win than
    it looked.
 
-1. The submitting thread at 1080p: it works as long as a frame. Its pieces are each 5-10 %
-   (refreshes, updates, the write watch, copies, the guards' lock), so the next step is
-   preparing two submissions at once where they touch no common host copy.
+1. The submitting thread at 1080p: it works as long as a frame (42-50 ms), and the title
+   waits for it at presents (av174span, above). Its pieces are each 5-20% (refreshes,
+   copies in the card's memory, the write watch, the title's bytes under flights). So
+   the next step is preparing two submissions at once where they touch no common host
+   copy, or taking the refreshes' own part off it. Right behind it is the card, at
+   25-40 ms of its own work a frame.
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
