@@ -740,11 +740,37 @@ No device was lost. Both runs were slower than av212line late in the world: the 
 2 GB less free from the start (21.4 GB against 23.4 GB), and both ended with about 1 GB
 free. The frame medians late in the world, 94-180 ms, came out the same either way.
 
+Then the host lists of the translating threads' lists (av215backs, av216inuse). Of those
+lists, 290-340 sat unused in their pool and held no host list. The 650-700 given to
+recordings held 530-580 host lists, and 429 of them had held theirs for more than 2 s, a
+count that did not move.
+
+A title list is made open and the title closes it at once. The title makes some 630 lists at
+its start, and many of them it never resets again. Each such recording was a reset and a
+close, and it got a list of ours, and that list a host list, whose allocator took its first
+recording's 450 KB of the driver's heap.
+
+Now a recording with nothing but its reset in it gets no list of ours. It is left out of the
+submission it is in, which runs nothing anyway (`VICTORY_THIN_EMPTY=0` turns that off).
+
+In av217empty, against av216inuse:
+
+| | av216inuse | av217empty |
+| --- | --- | --- |
+| Host lists alive | 1,060 | 625-639 |
+| Lists of the translating threads made | 987 | 517 |
+| Given to recordings, holding a host list for more than 2 s | 429 | 4 |
+| Process heap (MB) | 3,250 | 3,050 |
+| Private (GB) | 25.0-25.5 | 25.4-26.0 |
+| Frame medians, late world phases (ms) | 49-96 | 84-102 |
+
+The heap went down by the 470 KB each of those allocators had. The private memory and the
+frames are within the noise between runs (the PC had 20.8 and 21.5 GB free at the start).
+
 The memory still in reach:
 
-- The heap's 2.3 GB that is the runtime's and the driver's.
-- About 930 host lists held by the translating threads' lists (200-330 of them unused) and
-  some 300 idle ones.
+- The heap's 2.0 GB that is the runtime's and the driver's.
+- 120-300 idle host lists and some 100 held by recordings, against 1,800 before av208late.
 - The 5.2 GB shared with the card.
 
 ## What is next

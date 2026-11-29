@@ -995,11 +995,12 @@ fn log_memory() {
     let idle = crate::list::idle_lists();
     let backs = crate::list::thin::backs();
     let line = crate::host::lists_in_line();
+    let in_use = crate::list::thin::in_use();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
          reset since they were made: {}; of the host lists alive, {} kept idle (keeping {:.0} MB of \
-         scratch), {} held by lists of the translating threads ({} of those unused now), {} in flights          not settled, {} in {} settled flights waiting out the bury lag",
+         scratch), {} lists of the translating threads ({} of those unused now, {} of these with a host list; of the {} given to recordings {} with a host list, given more than 0.1 s ago {}, 0.5 s {}, 2 s {}), {} in flights not settled, {} in {} settled flights waiting out the bury lag",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
@@ -1007,6 +1008,12 @@ fn log_memory() {
         mb(idle.1),
         backs.0,
         backs.1,
+        backs.2,
+        in_use[0],
+        in_use[1],
+        in_use[2],
+        in_use[3],
+        in_use[4],
         line[0],
         line[2],
         line[1],

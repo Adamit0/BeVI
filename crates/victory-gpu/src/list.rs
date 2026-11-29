@@ -290,6 +290,17 @@ fn successor() -> Option<Option<crate::host::HostList>> {
     Some(Some(fresh))
 }
 
+/// Whether list `this` holds a host list (diagnostics).
+///
+/// # Safety
+/// `this` is a list of ours nobody records into.
+#[cfg(windows)]
+#[cfg(feature = "diagnostics")]
+pub(crate) unsafe fn has_host(this: This) -> bool {
+    // SAFETY: as the caller says.
+    unsafe { (*this.cast::<List>()).host.is_some() }
+}
+
 /// Gives list `this` of the translating threads a host list, closed, if it
 /// has none ([`back_hosts_late`]): its recording begins with a reset.
 #[cfg(windows)]

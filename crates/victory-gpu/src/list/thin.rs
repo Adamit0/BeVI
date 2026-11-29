@@ -153,10 +153,38 @@ impl Front {
         if self.closed {
             return;
         }
+        if self.words.len() == 2
+            && self.words[0] == RESET | 1 << 16
+            && empty_alone()
+            && let Some(recording) = &self.recording
+        {
+            let mut inner = held(&recording.inner);
+            if inner.back == 0 && inner.chunks.is_empty() && !inner.scheduled {
+                // Nothing recorded but the reset: no list of ours, no host
+                // list, and nothing to run.
+                inner.closed = true;
+                recording.empty.store(true, Release);
+                recording.done.store(true, Release);
+                recording.moved.notify_all();
+                drop(inner);
+                self.words.clear();
+                self.closed = true;
+                return;
+            }
+        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
     }
+}
+
+/// Whether a recording with nothing in it but its reset gets no list of ours
+/// (`VICTORY_THIN_EMPTY=0`: one, with a host list, as before). The title
+/// makes some 630 lists at its start and closes them, and at least 429 of
+/// them it never resets again: each held a host list, and its allocator the
+/// 450 KB of the driver's heap a first recording takes (av216inuse).
+fn empty_alone() -> bool {
+    crate::toggled!("VICTORY_THIN_EMPTY")
 }
 
 /// Streams' memory to use again.
@@ -170,11 +198,40 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// never let go).
 static BACKS_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// Lists of ours made, and of them those nobody uses now, for the memory
-/// line.
+/// Lists of ours made, of them those nobody uses now, and of those the ones
+/// holding a host list, for the memory line.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn backs() -> (u64, usize) {
-    (BACKS_MADE.load(Relaxed), held(&BACKS).len())
+pub(crate) fn backs() -> (u64, usize, usize) {
+    let backs = held(&BACKS);
+    // SAFETY: lists of ours nobody uses; the lock keeps them from being taken.
+    let hosts = backs.iter().filter(|&&b| unsafe { super::has_host(b as This) }).count();
+    (BACKS_MADE.load(Relaxed), backs.len(), hosts)
+}
+
+/// Lists of ours given to recordings, and since when (diagnostics: what holds
+/// the host lists).
+#[cfg(feature = "diagnostics")]
+static IN_USE: Mutex<Option<std::collections::HashMap<usize, std::time::Instant>>> = Mutex::new(None);
+
+/// Of the lists of ours given to recordings: how many hold a host list, and
+/// of those how many were given more than 0.1, 0.5 and 2 s ago.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn in_use() -> [usize; 5] {
+    let in_use = held(&IN_USE);
+    let Some(map) = in_use.as_ref() else { return [0; 5] };
+    let mut out = [map.len(), 0, 0, 0, 0];
+    for (&b, &since) in map {
+        // SAFETY: a list of ours; only whether it holds a host list is read
+        // (racy, for a count).
+        if unsafe { super::has_host(b as This) } {
+            out[1] += 1;
+            let age = since.elapsed().as_secs_f64();
+            out[2] += usize::from(age > 0.1);
+            out[3] += usize::from(age > 0.5);
+            out[4] += usize::from(age > 2.0);
+        }
+    }
+    out
 }
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -195,6 +252,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Closed with nothing in it but its reset ([`empty_alone`]): it has no
+    /// list of ours and is left out of submissions.
+    empty: AtomicBool,
 }
 
 #[derive(Default)]
@@ -218,6 +278,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            empty: AtomicBool::new(false),
         }
     }
 
@@ -249,6 +310,8 @@ impl Recording {
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
+                    #[cfg(feature = "diagnostics")]
+                    held(&IN_USE).get_or_insert_default().insert(inner.back, std::time::Instant::now());
                 }
                 (chunk, inner.back as This)
             };
@@ -277,6 +340,10 @@ impl Drop for Recording {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
+            #[cfg(feature = "diagnostics")]
+            if let Some(map) = held(&IN_USE).as_mut() {
+                map.remove(&inner.back);
+            }
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
@@ -350,7 +417,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            front.recording.clone().filter(|r| !r.empty.load(Acquire))
         })
         .collect()
 }

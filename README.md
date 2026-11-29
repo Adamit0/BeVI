@@ -109,7 +109,8 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
   (`VICTORY_PRELUDE_SHARED`): 0.7 GB less of the driver's heap. A list that ran goes
   back to the idle ones after 8 settled flights instead of 64, and what it named is still
   kept the 64 (`VICTORY_LIST_LAG`): 650 fewer host lists, 0.6 GB less heap and about
-  1 GB less private memory.
+  1 GB less private memory. A title list closed with nothing recorded in it gets no host
+  list (`VICTORY_THIN_EMPTY`): 420 fewer host lists, 0.2 GB less heap.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put
