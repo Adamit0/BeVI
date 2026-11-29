@@ -389,6 +389,11 @@ are for flights, for the heaps' records and for the wide threads.
 
 ### What holds the frame at 1080p, by the card's own stamps (runs av174span, av175send and av176send, 2026-11-29)
 
+(These three runs' binary still held the temporary switch of av173slow, and it was on:
+the descriptor tables cost twice as much on the recording threads, about 3 ms more a
+frame. Both arms of each A/B had it, so the comparisons stand. The submitting thread's
+numbers are its own.)
+
 With `VICTORY_CARD_SPANS=1` the card stamps the start and end of each submission. In the
 steady world of av174span (frames of 43-45 ms) it worked 25-32 ms a frame. It stood
 13-17 ms between submissions, nearly all of it while the submitting thread prepared the
@@ -429,6 +434,24 @@ worked about 2 ms less with it in both. It stays off.
 For 30 frames a second both have to come down to 33 ms: the submitting thread from
 42-50 ms, and the card from 25-40 ms. The card's work grows with the scene.
 
+### Two submissions prepared at once: nothing to win as planned (runs av177join and av178probe, 2026-11-29)
+
+The plan was to prepare a submission while the one before it is still being prepared,
+where the two refresh no host copy in common. A temporary count (av178probe, steady
+world) looked at each submission against the one before it. There were 17 submissions
+a frame and 5,000 refreshes of host copies. Only 4.2 submissions touched no copy the
+one before had refreshed, and 2.2 of those refreshed nothing at all. Nearly every
+submission refreshes copies the last one did: the title's heap, its ring of constants.
+So the two would wait for each other almost always.
+
+Joining parts instead (`VICTORY_JOIN_PARTS`) prepares several as one where nothing done
+for the later ones reads what the earlier ones write. Copies shared by both are fine
+for it. In the A/B (av177join, 6 s phases) the steady medians were 49.3-53.7 ms with it
+(51.0 on average) and 49.7-53.4 without (52.0). The submitting thread worked about
+2 ms less. The long frames of the earlier runs did not come back: the streaming phases
+were 99-148 ms with it, 116-137 without. It stays off for now: it is worth about as
+much as `VICTORY_SEND_THREAD`, and the two together are untried.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -443,9 +466,10 @@ For 30 frames a second both have to come down to 33 ms: the submitting thread fr
 1. The submitting thread at 1080p: it works as long as a frame (42-50 ms), and the title
    waits for it at presents (av174span, above). Its pieces are each 5-20% (refreshes,
    copies in the card's memory, the write watch, the title's bytes under flights). So
-   the next step is preparing two submissions at once where they touch no common host
-   copy, or taking the refreshes' own part off it. Right behind it is the card, at
-   25-40 ms of its own work a frame.
+   preparing two submissions at once does not apply: consecutive submissions nearly
+   always share host copies (av178probe). What is left is making each piece cheaper,
+   or `VICTORY_JOIN_PARTS` and `VICTORY_SEND_THREAD` together (about 2 ms each alone).
+   Right behind it is the card, at 25-40 ms of its own work a frame.
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
