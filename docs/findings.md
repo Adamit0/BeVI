@@ -456,11 +456,11 @@ before. The measuring script does too, so the runs above are of the real setup.
 ### Joined parts and the sending thread together (runs av179both and av180sendplay, 2026-11-29)
 
 The four ways (av179both, 6 s phases, `VICTORY_JOIN_PARTS` and `VICTORY_SEND_THREAD` by
-A/B) did not split apart in the steady world. The medians were 53.7-56.4 ms with
-neither, 49.6-51.2 with joined parts alone (what `play.ps1` does), 50.8-54.7 with the
-sending thread alone, and 53.2-54.2 with both. Both together were best in one
-streaming phase (50.1 against 76.2 for joined parts alone) and worst in another (91.3
-against 67.9).
+A/B) put joined parts alone ahead in the steady world. The medians were 53.7-56.4 ms
+with neither, 49.6-51.2 with joined parts alone (what `play.ps1` does: 3-5 ms won),
+50.8-54.7 with the sending thread alone, and 53.2-54.2 with both. Both together were
+best in one streaming phase (50.1 against 76.2 for joined parts alone) and worst in
+another (91.3 against 67.9).
 
 So the sending thread was measured alone on top of joined parts (av180sendplay, 6 s
 phases, eleven of each). The four steady pairs were 49.7 / 49.5, 48.4 / 50.4,
@@ -473,8 +473,8 @@ with it was 2-18 ms better in three phases and even in three. It stays off: noth
 in the steady world, and another 6-7 ms of a core a frame.
 
 Why the submitting thread does not get faster: what the sending thread takes off it
-comes back as waiting. The thread is held by the title's pace (17-19 ms a frame at
-presents, in both) and by the card behind it (31-38 ms of its own work a frame). It
+comes back as waiting. The thread is held by the title's pace (15-19 ms a frame at
+presents, in both) and by the card behind it (29-38 ms of its own work a frame). It
 runs as long as the frame because the frame waits for it and it waits for the frame,
 not because one piece is too long.
 
