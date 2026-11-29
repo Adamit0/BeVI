@@ -1480,7 +1480,9 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        let early = crate::timeline::span("binding: textures picked by index");
         self.early_textures(list, p, compute);
+        early.end();
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1544,7 +1546,9 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let tabling = crate::timeline::span("binding: tables");
             let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute);
+            tabling.end();
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1568,7 +1572,10 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let readying = crate::timeline::span("binding: title memory by address");
+                let ready = self.memory_ready(list, &t, compute, use_);
+                readying.end();
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     failed("title memory by address without a view heap");
                     return false;
@@ -3244,13 +3251,16 @@ impl State {
             }
         }
         fresh.sort_unstable();
+        let entering = crate::timeline::span("tables: the title's own");
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 self.table_entry(list, u, compute);
             }
         }
+        entering.end();
         let mut made = Few::default();
         for &slot in fresh.iter() {
+            let mut piece = crate::timeline::span("tables: a fresh one's key");
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -3311,6 +3321,7 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (used.as_ptr() as usize, used.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                piece.next("tables: a fresh one made before");
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -3361,6 +3372,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            piece.next("tables: a fresh one made now");
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -3886,6 +3898,7 @@ impl State {
             ));
             return false;
         }
+        let mut _part = crate::timeline::span("indirect: finding the arguments");
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -3912,6 +3925,7 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        _part.next("indirect: a batched clamp");
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -3945,6 +3959,7 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        _part.next("indirect: the window");
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -3969,6 +3984,7 @@ impl State {
                     }
                     _ => (stride, max),
                 };
+                _part.next("indirect: refreshing the arguments");
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
@@ -3976,6 +3992,7 @@ impl State {
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
+                _part.next("indirect: the clamp");
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
@@ -4003,6 +4020,7 @@ impl State {
                 (bounded, 0)
             }
         };
+        _part.next("indirect: binding");
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -4025,6 +4043,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        _part.next("indirect: the host's call");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4037,6 +4056,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        _part.next("indirect: after the call");
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4250,6 +4270,7 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    let _readable = crate::timeline::span("a view made readable");
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);

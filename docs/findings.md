@@ -249,6 +249,34 @@ submissions, waiting for the title's. At 1080p in this scene the wall is before 
 It stays off by default, since it costs another 7 ms of a core a frame. It is worth
 trying again once the submitting thread is the wall again.
 
+### Inside the recording threads' long list calls; staging buffers made outside the table's lock (VICTORY_STAGING_OUTSIDE, on; runs av159tl, av160tl and av161stg, 2026-11-29)
+
+Spans inside `execute_indirect` and `State::bind` (`draw.rs`; one load of a flag
+without the timeline) split the long list calls. In av160tl the timeline's own events
+make the frames slower than without it, so the numbers below are for proportions only.
+The argument clamp, the batched clamp, finding the arguments and the host's
+`ExecuteIndirect` together took under 10 ms a frame, all threads together. Binding took
+the rest. Of binding, the descriptor tables (`State::tables`) took 160-360 ms a frame
+over all eight recording threads, 3,000-7,000 calls of 30-50 µs each:
+
+- tables made fresh in the list, the first time: 170 ms (5,000 calls);
+- the title's own tables, mirrored slot by slot: 110 ms (2,300);
+- fresh tables made before in the list: 56 ms (860);
+- making views readable (`readable`), inside all three: 200 ms (740).
+
+Most of `readable` was waits. The recording threads waited up to 74 ms, three at a time,
+in `texture::staging` and `texture::is_staged`, behind another recording thread that held
+the table of staging buffers. With the table locked, that thread took a piece of the
+staging pool, or a buffer of its own, for a texture and zeroed it.
+
+Now the staging buffer is made with the table let go. If another thread made one for the
+same texture meanwhile, that one is used and this one released. Staging buffers let go
+(the sweep, a texture the title released, `unstage`) are also released after the table
+is let go. In the A/B (av161stg, 6 s phases) the steady world was the same with it and
+without it: medians 40.0-52.3 ms with it, 46.8-62.9 without. Streaming phases were
+shorter with it in four of five pairs. `VICTORY_STAGING_OUTSIDE=0` puts it back under
+the lock.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -259,8 +287,10 @@ trying again once the submitting thread is the wall again.
    Locks by region of the address space, or the protection changes taken out of the lock,
    would let these go side by side.
 
-1. The title's recording threads at 1080p: long list calls, most of them
-   `ExecuteIndirect` (about 150 µs each, the refreshes and binding before it). Then the
+1. The title's recording threads at 1080p: the descriptor tables `State::tables` makes
+   for each draw, 30-50 µs a call and thousands a frame (made afresh in every list, the
+   title's own mirrored slot by slot). Keeping fresh tables from one list to the next,
+   while their records and views are unchanged, would save most of it. Then the
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
 2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2; not measured here yet), and the passes that run for nothing

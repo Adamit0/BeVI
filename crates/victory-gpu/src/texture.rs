@@ -508,8 +508,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut map_guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map_guard.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -520,6 +520,8 @@ pub(crate) fn let_go_idle() {
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
+    let outside = staging_outside();
+    let mut gone = Vec::new();
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
@@ -528,9 +530,15 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if outside {
+                gone.push(s.clone());
+            }
         }
         keep
     });
+    // Released when the table is let go (`staging_outside`).
+    drop(map_guard);
+    drop(gone);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
@@ -617,9 +625,9 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
-    }
+    let gone = map.as_mut().and_then(|map| map.remove(&resource));
+    drop(map);
+    drop(gone);
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -1487,9 +1495,9 @@ impl Staging {
 /// anew.
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    let gone = map.as_mut().and_then(|map| map.remove(&(resource as usize)));
+    drop(map);
+    drop(gone);
 }
 
 /// Where a staged title texture's memory is: address and bytes.
@@ -1773,20 +1781,41 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// Whether a staging buffer is made, and those let go are released,
+/// outside the lock of the table of them (`VICTORY_STAGING_OUTSIDE=0`: under
+/// it). Made under it, the buffer's piece of the pool (or a buffer of its
+/// own) was taken and zeroed with the table locked; in a timeline of the
+/// world (run av160tl) recording threads that sampled other textures
+/// waited up to 74 ms behind it, three at a time.
+fn staging_outside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_STAGING_OUTSIDE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_OUTSIDE").is_none_or(|v| v != "0"))
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
+    let asked = first;
+    let fits = |s: &Staging| s.first <= asked.max(copy.base) && s.serial == copy.serial;
+    let outside = staging_outside();
+    let mut held = Some(STAGING.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(map) = held.as_mut()
+        && let Some(s) = map.get_or_insert_with(HashMap::new).get(&(resource as usize))
+        && fits(s)
     {
         return Some(s.clone());
     }
+    if outside {
+        held = None;
+    }
+    let _making = crate::timeline::span("a texture's staging made");
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -1841,9 +1870,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
-    tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -1873,7 +1899,25 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
     });
-    map.insert(resource as usize, s.clone());
+    let mut map = held.unwrap_or_else(|| STAGING.lock().unwrap_or_else(|e| e.into_inner()));
+    let table = map.get_or_insert_with(HashMap::new);
+    // Made by another thread while this one made its own: that one, and
+    // this one goes (after the table is let go).
+    if outside
+        && let Some(other) = table.get(&(resource as usize))
+        && fits(other)
+    {
+        let other = other.clone();
+        drop(map);
+        drop(s);
+        return Some(other);
+    }
+    let old = table.insert(resource as usize, s.clone());
+    drop(map);
+    drop(old);
+    tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     Some(s)
 }
 

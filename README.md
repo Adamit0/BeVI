@@ -95,6 +95,9 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **The card waits, not the preparing thread**: a submission whose descriptor
   records are still being copied goes to the queue at once, behind a wait of the
   card for them (`VICTORY_HEAP_WAIT_CARD`, 2026-11-29): 4-8 ms off a world frame.
+- **Textures streaming in do not hold up the other recording threads**: a texture's
+  staging buffer is made and zeroed outside the lock of the table of them
+  (`VICTORY_STAGING_OUTSIDE`, 2026-11-29); recording threads waited up to 74 ms behind it.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put
