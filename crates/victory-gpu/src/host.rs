@@ -7640,6 +7640,52 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 #[cfg(feature = "diagnostics")]
 static FRONT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Diagnostics, of a piece of [`Batch::refresh_front`]'s spread work: when
+/// dropped, if it is the longest of its spreading so far, its nanoseconds,
+/// when it began after the spreading did, its nanoseconds asking the write
+/// watch and copying and its bytes copied ([`crate::shadow::piece`]), and
+/// what it was (address, bytes, 1 for a texture).
+#[cfg(feature = "diagnostics")]
+struct Longest<'a> {
+    slots: &'a Mutex<[u64; 8]>,
+    began: std::time::Instant,
+    at: u64,
+    piece: [u64; 3],
+    what: [u64; 3],
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Longest<'_> {
+    fn drop(&mut self) {
+        let ns = self.began.elapsed().as_nanos() as u64;
+        let now = crate::shadow::piece();
+        let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if ns > s[0] {
+            *s = [
+                ns,
+                self.at,
+                now[0] - self.piece[0],
+                now[1] - self.piece[1],
+                now[2] - self.piece[2],
+                self.what[0],
+                self.what[1],
+                self.what[2],
+            ];
+        }
+    }
+}
+
+/// Diagnostics, since the last frame-rate line: of the longest pieces of
+/// [`Batch::refresh_front`]'s spreadings, nanoseconds asking the write watch,
+/// nanoseconds copying, bytes copied.
+#[cfg(feature = "diagnostics")]
+static LONGEST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Diagnostics, since the last frame-rate line: the longest piece of all,
+/// its nanoseconds, address, bytes, 1 for a texture, then as in [`LONGEST`].
+#[cfg(feature = "diagnostics")]
+static LONGEST_TOP: Mutex<[u64; 7]> = Mutex::new([0; 7]);
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7722,11 +7768,14 @@ fn split_line(frames: f64) {
         o[7] / 1e6,
     );
     let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let top = std::mem::take(&mut *LONGEST_TOP.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!(
         "the refreshes ahead of the steps per frame: {:.1} ms finding the spans, {:.1} telling those known to copy nothing, {:.1} \
          asking the write watch ahead, {:.1} spread over threads, {:.1} letting the asking go; on all threads {:.1} ms for {:.0} \
          textures, {:.1} for {:.0} copies refreshed, {:.1} telling those known to copy nothing; {:.1} flushes of many; of the \
-         finding {:.1} ms going over {:.0} steps (or the lists' copies, VICTORY_FRONT_LISTS)",
+         finding {:.1} ms going over {:.0} steps (or the lists' copies, VICTORY_FRONT_LISTS); the longest piece of each \
+         spreading summed {:.1} ms, begun {:.1} ms after the spreading, {:.1} of them textures, {:.1} ms asking the write watch, \
+         {:.1} copying {:.2} MB; the longest of all {:.2} ms, {:#x}+{:#x}, texture {}, {:.2} asking, {:.2} copying {:.2} MB",
         r[0] / 1e6,
         r[1] / 1e6,
         r[2] / 1e6,
@@ -7740,6 +7789,19 @@ fn split_line(frames: f64) {
         r[11],
         r[12] / 1e6,
         r[10],
+        r[13] / 1e6,
+        r[14] / 1e6,
+        r[15],
+        LONGEST[0].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+        LONGEST[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+        LONGEST[2].swap(0, Ordering::Relaxed) as f64 / frames / f64::from(1 << 20),
+        top[0] as f64 / 1e6,
+        top[1],
+        top[2],
+        top[3],
+        top[4] as f64 / 1e6,
+        top[5] as f64 / 1e6,
+        top[6] as f64 / f64::from(1 << 20),
     );
     let w: Vec<f64> = sender::STATS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -8366,9 +8428,23 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        // Diagnostics: the longest piece, and when it began after the
+        // spreading did (nanoseconds).
+        #[cfg(feature = "diagnostics")]
+        let longest = std::sync::Arc::new(Mutex::new([0u64; 8]));
+        #[cfg(feature = "diagnostics")]
+        let (longest_in, spreading) = (longest.clone(), std::time::Instant::now());
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let mut _longest = Longest {
+                slots: &longest_in,
+                began,
+                at: began.duration_since(spreading).as_nanos() as u64,
+                piece: crate::shadow::piece(),
+                what: [0, 0, 1],
+            };
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -8377,6 +8453,10 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
+            #[cfg(feature = "diagnostics")]
+            {
+                _longest.what = [*from as u64, (*to - *from) as u64, 0];
+            }
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -8396,7 +8476,20 @@ impl Batch {
             }
         });
         #[cfg(feature = "diagnostics")]
-        front.front(3);
+        {
+            front.front(3);
+            let l = *longest.lock().unwrap_or_else(|e| e.into_inner());
+            FRONT[13].fetch_add(l[0], Ordering::Relaxed);
+            FRONT[14].fetch_add(l[1], Ordering::Relaxed);
+            FRONT[15].fetch_add(l[7], Ordering::Relaxed);
+            for k in 0..3 {
+                LONGEST[k].fetch_add(l[2 + k], Ordering::Relaxed);
+            }
+            let mut top = LONGEST_TOP.lock().unwrap_or_else(|e| e.into_inner());
+            if l[0] > top[0] {
+                *top = [l[0], l[5], l[6], l[7], l[2], l[3], l[4]];
+            }
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }

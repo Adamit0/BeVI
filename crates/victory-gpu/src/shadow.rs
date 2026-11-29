@@ -2225,6 +2225,28 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Diagnostics: this thread's refreshes so far, nanoseconds asking the write
+/// watch, nanoseconds copying, bytes copied ([`piece`], `crate::host`'s `Longest`).
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static REFRESHING: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(feature = "diagnostics")]
+fn piece_add(at: usize, n: u64) {
+    REFRESHING.with(|p| {
+        let mut v = p.get();
+        v[at] += n;
+        p.set(v);
+    });
+}
+
+/// Diagnostics: [`REFRESHING`] of this thread.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn piece() -> [u64; 3] {
+    REFRESHING.with(std::cell::Cell::get)
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -3858,11 +3880,23 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            #[cfg(feature = "diagnostics")]
+            piece_add(0, asking.elapsed().as_nanos() as u64);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                let copying = std::time::Instant::now();
                 let copied = self.copy_stale(from, to, now, &written);
+                #[cfg(feature = "diagnostics")]
+                {
+                    piece_add(1, copying.elapsed().as_nanos() as u64);
+                    piece_add(2, copied as u64);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {

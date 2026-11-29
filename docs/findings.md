@@ -582,6 +582,47 @@ title wrote, in a range a flight declared it writes, that the submission reads. 
 than that would need to know which bytes the shaders will write, which the CPU learns
 only once they did.
 
+### The refreshes ahead of the steps: one piece holds each spreading, and the PC pages (runs av204long to av206mem, 2026-11-29)
+
+The refreshes ahead of a submission's steps are spread over the threads (`refresh_front`):
+some 40 spreadings a frame, 7-25 ms of the submitting thread's frame in the steady world.
+The frame line now gives the longest piece of each spreading. Summed over a frame, those
+pieces took 6-20 ms, about 70-80% of the spreading's time, and began 1-5 ms after it
+(av204long). The work of a spreading is spread well enough; it waits for one piece.
+
+Of those longest pieces (av205lf, steady world, per frame): 4.4 ms went to asking the
+write watch and 4.2 to copying, and 4-7 of the 40 were textures. The longest piece of a
+frame was often a refresh of 1-4 MB that copied almost nothing and asked the write watch
+for 7-35 ms. That is the guards' lock and the page protections for view memory: about
+30 ms a frame of waiting for the guards, summed over threads. Other longest pieces copied
+0.3-0.8 MB in 30-106 ms.
+
+Copies that slow are not memory speed. A record of the system's memory counters through
+a run (av206mem) showed this. Before the world, 16-23 GB of the PC's 31.4 GB was free.
+Within 30 s of the world's arrival, 0.5-2 GB was left. From then on the system read pages
+back from disk all through the steady world: 50-5,000 reads a second, 300-60,000 pages a
+second. The process had 28 GB private, 22.4 GB of it in memory; the page file had held up
+to 10.4 GB. So a refresh, a texture look or a title thread now and then waits for a page
+from disk.
+
+Where the memory is, in the world (av206mem):
+
+| What | MB |
+| --- | --- |
+| The PC's memory shared with the card, in use | 6,862 |
+| Host copies of title memory (CPU side), of them windows outside buffers | 3,545 (2,616) |
+| Host textures (in the card's memory) | 6,352 |
+| Our own allocations | 1,785 |
+| Host lists' scratch memory | 422 |
+| Shader containers and translations | 401 |
+
+The card's own memory had 1.5 GB to spare (9,670 MB in use of 11,176).
+
+Starting the copies whose last refresh took longest first, ahead of the textures
+(`VICTORY_LONG_FIRST`, av205lf, not kept), changed nothing. The longest piece began
+3.1 ms after its spreading with it and 3.0 without, and spreadings took 15.9 ms
+against 16.7. Which piece is longest changes from one submission to the next.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
@@ -603,7 +644,12 @@ only once they did.
    The card is not the wall: it works about 32 ms a frame and waits 20 (av183names).
    The write watch is about 20 microseconds a kernel call, about 230 calls a frame. The
    title's bytes under flights are bound by memory (av199page to av202pf, above), and the
-   pages compared are already only those the submission reads (av203ref, above).
+   pages compared are already only those the submission reads (av203ref, above). The
+   refreshes wait for their longest piece, which waits for the guards or for pages from
+   disk (av204long to av206mem, above).
+1b. The PC's memory: in the world the system pages all the time (av206mem, above). Less
+   memory of ours (the 6.9 GB shared with the card, the 3.5 GB of host copies) is now a
+   matter of frame times too, not only of fitting.
 2. The title's recording threads at 1080p: the descriptor tables weigh about 3 ms a
    frame (av173slow, above), so keeping them across lists is worth 1-2 ms at most. The
    preparing thread again (`VICTORY_SEND_THREAD` is ready for when it is the wall).
