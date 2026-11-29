@@ -30,7 +30,7 @@ What is known to be wrong:
 - Rooms with little direct light are darker without `-RayTracing` (the stand-in for
   its indirect light sees only what is on screen: no sky through a window behind the
   camera); night rooms stay nearly black.
-- Memory: the world takes 26-28 GB of the PC's memory; with 32 GB little is left
+- Memory: the world takes 26-27 GB of the PC's memory; with 32 GB little is left
   and the title waits on the disk more (textures late, loading mid-scene).
 - Some faces in cutscenes (the woman with sunglasses) look speckled.
 - Two of the console's ways to make pipelines from compiled programs (device
@@ -101,6 +101,10 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
 - **Recording threads share fewer contended locks**: each remembers the loose windows and
   descriptor views it found, and table slots take a COM hold only when their resource
   changes (`VICTORY_QUICK_LOOSE`, `VICTORY_QUICK_VIEWS`, `VICTORY_KEEP_REF`, 2026-11-29).
+- **Fewer command lists held for nothing**: a list of the threads that translate the
+  title's calls takes a host list only when its recording begins, not right after its
+  submission (`VICTORY_BACK_HOSTS_LATE`, 2026-11-29). That is about 350 fewer host
+  lists, 0.5 GB less heap and 0.9 GB less private memory in the world.
 - **Card copies**: only the changed ones are looked at; descriptor slots come back
   when the lists that used them have run.
 - **No stall every few seconds**: the memory figures and the log lines are put

@@ -251,8 +251,58 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// profile cpu-1), and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
+/// (`VICTORY_IDLE_LISTS=<n>` sets the count.)
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// [`IDLE_MOST`]'s count, or `VICTORY_IDLE_LISTS`.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_IDLE_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(IDLE_MOST.0))
+}
+
+/// Whether a submitted list of the translating threads (`VICTORY_THIN=1`)
+/// is left without a host list until its next recording begins
+/// ([`give_host`]), instead of with a new one (`VICTORY_BACK_HOSTS_LATE=0`).
+/// Each host list is two command allocators, and an allocator keeps the
+/// memory of the longest recording it held: in the world 2,000 host lists
+/// were alive, 950 of them held by those lists and most of those sitting
+/// between a submission and the title's next reset (run av207lists), while
+/// the driver's write-combined memory grew 8-10 MB for each host list made
+/// (av206mem).
+#[cfg(windows)]
+fn back_hosts_late() -> bool {
+    crate::toggled!("VICTORY_BACK_HOSTS_LATE") && thin::on()
+}
+
+/// What a submitted list keeps in place of the host list taken from it: a
+/// new one, closed (the title's next call on its list is a reset, which
+/// wants it closed), or none ([`back_hosts_late`]). `None`: no new one
+/// could be had.
+#[cfg(windows)]
+fn successor() -> Option<Option<crate::host::HostList>> {
+    if back_hosts_late() {
+        return Some(None);
+    }
+    let fresh = fresh_list()?;
+    fresh.close();
+    Some(Some(fresh))
+}
+
+/// Gives list `this` of the translating threads a host list, closed, if it
+/// has none ([`back_hosts_late`]): its recording begins with a reset.
+#[cfg(windows)]
+pub(crate) fn give_host(this: This) {
+    // SAFETY: a list of ours nobody else uses now.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_none()
+        && let Some(fresh) = fresh_list()
+    {
+        fresh.close();
+        list.host = Some(fresh);
+    }
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -260,6 +310,15 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Host lists kept idle ([`IDLE`]) and the upload bytes they keep, for the
+/// memory line.
+#[cfg(windows)]
+#[cfg(feature = "diagnostics")]
+pub(crate) fn idle_lists() -> (usize, u64) {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len(), idle.1)
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -293,7 +352,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -301,7 +360,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -417,16 +476,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        if list.host.is_none() {
+            continue;
+        }
+        let Some(fresh) = successor() else {
+            continue;
+        };
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -489,17 +548,18 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
+        if unsafe { (*list).host.is_none() } {
+            continue;
+        }
+        let Some(fresh) = successor() else {
+            continue;
+        };
+        // SAFETY: as above.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
                 continue;
             };
             let uploads =

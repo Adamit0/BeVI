@@ -166,6 +166,16 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours made (each holds a host list while it lives: they are
+/// never let go).
+static BACKS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Lists of ours made, and of them those nobody uses now, for the memory
+/// line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn backs() -> (u64, usize) {
+    (BACKS_MADE.load(Relaxed), held(&BACKS).len())
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -292,8 +302,10 @@ fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
+        super::give_host(back as This);
         return back as This;
     }
+    BACKS_MADE.fetch_add(1, Relaxed);
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
     super::close(list);
     list

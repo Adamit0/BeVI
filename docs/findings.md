@@ -623,6 +623,68 @@ Starting the copies whose last refresh took longest first, ahead of the textures
 3.1 ms after its spreading with it and 3.0 without, and spreadings took 15.9 ms
 against 16.7. Which piece is longest changes from one submission to the next.
 
+### The PC's memory: host lists held for nothing (runs av207lists to av209idle, 2026-11-29)
+
+The memory map of av206mem, in the world (MB committed, in memory):
+
+| Kind | Committed | In memory |
+| --- | --- | --- |
+| Mappings at host addresses with no file (the buffers shared with the card) | 7,233 | 5,160 |
+| Process heap segments | 5,071 | 4,851 |
+| Views of the title's pages | 5,193 | 3,141 |
+| Write-combined | 12,688 | 2,972 |
+| Other private allocations of 1 MB and more | 3,302 | 2,826 |
+| The title's heaps | 4,671 | 1,921 |
+| Windows of title memory | 1,784 | 1,528 |
+
+The write-combined allocations are mostly not the PC's memory. 106 of them are 64 MB, the
+same count as the texture blocks in the card's memory (5,568 MB of textures and 384 MB of
+staging, `pool.rs`). The driver maps those blocks into the process. Our own allocations
+are about 1 GB of the heap's 4.9 GB. The rest belongs to the graphics runtime and the
+driver, and it grew with the host lists. When the world arrived, the lists went from 832
+to 1,783 and the heap grew by 2 GB.
+
+A new line on the memory log says where the host lists alive are (av207lists, steady
+world). There were about 2,050 of them:
+
+- 150-280 kept idle.
+- 950 held by lists of the translating threads (`VICTORY_THIN=1`). Of those, 150-320 sat
+  unused in the pool of such lists.
+- About 900 in flight or waiting out the bury lag.
+
+A submitted list was given a new host list right away, for its next recording. A list of
+the translating threads keeps it until the title resets its list and a new recording takes
+the list from the pool. That is most of the 950.
+
+Each host list is two command allocators. An allocator keeps the memory of the longest
+recording it ever held.
+
+Now such a list gets its host list only when a recording begins (`thin::back_list`,
+`list::give_host`). `VICTORY_BACK_HOSTS_LATE=0` turns that off.
+
+In av208late, against av207lists:
+
+| | av207lists | av208late |
+| --- | --- | --- |
+| Host lists alive | 2,082 | 1,730 |
+| Process heap (MB) | 5,089 | 4,614 |
+| Private (GB) | 28.1 | 27.2 |
+| Pages read in a second, steady world (mean) | 7,013 | 4,479 |
+| Frame medians (ms) | 81-86 | 79-86 |
+
+Lists made a frame stayed at 0.3, and frames did not change. The page reads are noisy from
+one run to the next.
+
+Fewer idle host lists (`VICTORY_IDLE_LISTS=128` against 512, av209idle, not kept) cut
+another 130 lists. But the host then made 15 lists a frame, which took 16.6 ms, and frames
+went to 104-150 ms. That agrees with the note at `IDLE_MOST`.
+
+The memory still in reach:
+
+- The 3.6 GB of the heap that is the runtime's and the driver's. That is about 46,000 host
+  textures, 15,000 shared buffers and 1,700 host lists.
+- The 5.2 GB shared with the card.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
