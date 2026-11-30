@@ -83,26 +83,22 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// The switches; an unknown mode or preset name is an error.
+    /// The switches; an unknown mode or preset name is an error where DLSS
+    /// or the FSR path uses it.
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
+        let dlss = on("VICTORY_DLSS");
         let framegen = on("VICTORY_FRAMEGEN");
-        let mode = match var("VICTORY_DLSS_MODE") {
-            Some(name) => Mode::from_name(&name).ok_or_else(|| {
-                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
-            })?,
-            // Frame generation alone keeps the scene at the output's size.
-            None if framegen && !on("VICTORY_DLSS") => Mode::Dlaa,
-            None => Mode::Quality,
-        };
-        let preset = match var("VICTORY_DLSS_PRESET") {
-            Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
-            None => 0,
-        };
+        let (mode, preset) = mode_and_preset(
+            var("VICTORY_DLSS_MODE"),
+            var("VICTORY_DLSS_PRESET"),
+            dlss,
+            framegen,
+            on("VICTORY_FSR_PATH"),
+        )?;
         Ok(Asked {
-            dlss: on("VICTORY_DLSS"),
+            dlss,
             framegen,
             mode,
             preset,
@@ -119,6 +115,33 @@ impl Asked {
     pub fn any(&self) -> bool {
         self.dlss || self.framegen
     }
+}
+
+/// `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET`: validated only when DLSS
+/// or the FSR path uses them, so a bad value is no error with both off; a
+/// blank value names nothing, as if it were unset.
+fn mode_and_preset(
+    mode: Option<String>,
+    preset: Option<String>,
+    dlss: bool,
+    framegen: bool,
+    fsr_path: bool,
+) -> Result<(Mode, u32), String> {
+    let validate = dlss || fsr_path;
+    let mode = match mode.filter(|v| !v.trim().is_empty()) {
+        Some(name) if validate => Mode::from_name(&name).ok_or_else(|| {
+            format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
+        })?,
+        // Frame generation alone keeps the scene at the output's size.
+        _ if framegen && !dlss => Mode::Dlaa,
+        _ => Mode::Quality,
+    };
+    let preset = match preset.filter(|v| !v.trim().is_empty()) {
+        Some(name) if validate => plan::preset(&name)
+            .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
+        _ => 0,
+    };
+    Ok((mode, preset))
 }
 
 /// What [`init`] made available: the upscaling (the title's renderer may be
@@ -820,10 +843,30 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
-            if framegen {
-                note(host, &up, id);
+            if !dlss {
+                // Frame generation alone: the title's own upscaling runs, so
+                // its inputs are noted here.
+                if framegen {
+                    note(host, &up, id);
+                }
+                return false;
             }
-            dlss && evaluate(host, &up, id)
+            match evaluate(host, &up, id) {
+                Evaluated::Recorded => {
+                    // Armed only from a frame DLSS really upscaled.
+                    if framegen {
+                        note(host, &up, id);
+                    }
+                    true
+                }
+                // Nothing wrote the output: a plain upscaling does, there.
+                Evaluated::Failed => crate::upscale_fallback::record_on(host, &up),
+                // Streamline may have changed bindings before failing.
+                Evaluated::FailedLate => {
+                    crate::upscale_fallback::record_on(host, &up);
+                    true
+                }
+            }
         }),
     );
     if !asked {
@@ -998,15 +1041,26 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
+/// What [`evaluate`] did.
+enum Evaluated {
+    /// DLSS recorded the upscaling.
+    Recorded,
+    /// It recorded nothing, before Streamline could change anything.
+    Failed,
+    /// It recorded nothing, but `slEvaluateFeature` failed: Streamline may
+    /// have changed bindings before failing.
+    FailedLate,
+}
+
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
-/// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
-    let Some(plan) = PLAN.get() else { return false };
+/// title's list is now).
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
+    let Some(plan) = PLAN.get() else { return Evaluated::Failed };
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
-        false
+        Evaluated::Failed
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
     // title-written textures, depth twins), then in the states DLSS is told.
@@ -1035,7 +1089,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     }
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(RecordFailure::Before(why)) => return fail(&why),
+        Err(RecordFailure::Evaluated(why)) => {
+            FAILED.fetch_add(1, Relaxed);
+            tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+            return Evaluated::FailedLate;
+        }
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
@@ -1072,7 +1131,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             "DLSS: upscaling recorded in place of the title's FidelityFX"
         );
     }
-    true
+    Evaluated::Recorded
 }
 
 /// Colour, depth, motion vectors, exposure, reactive mask, (transparency),
@@ -1124,11 +1183,38 @@ fn evaluated(code: i32) -> Option<bool> {
     }
 }
 
+/// Why [`record`] recorded nothing: before `slEvaluateFeature`, or at it,
+/// which may have changed bindings before reporting the error.
+enum RecordFailure {
+    Before(String),
+    Evaluated(String),
+}
+
+impl From<String> for RecordFailure {
+    fn from(why: String) -> Self {
+        Self::Before(why)
+    }
+}
+
+impl From<&str> for RecordFailure {
+    fn from(why: &str) -> Self {
+        Self::Before(why.to_owned())
+    }
+}
+
+impl std::fmt::Display for RecordFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Before(why) | Self::Evaluated(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1200,7 +1286,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
-        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
+        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)).into());
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
@@ -1209,7 +1295,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
-        return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
+        return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)).into());
     }
     let kinds = [
         (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
@@ -1234,7 +1320,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
     let Some(over_budget) = evaluated(code) else {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+        return Err(RecordFailure::Evaluated(format!(
+            "slEvaluateFeature: {} ({code})",
+            abi::result_name(code)
+        )));
     };
     Ok(Recorded {
         mode,
@@ -2035,5 +2124,46 @@ mod budget_tests {
         }
         assert_eq!(past_budget(0, 15.0), "");
         assert_eq!(past_budget(15, 15.0), "; 1.00 of them with the card's memory past its budget");
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::{Mode, mode_and_preset};
+
+    fn value(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+
+    /// A bad mode or preset is an error only when DLSS or the FSR path uses
+    /// them; otherwise the defaults, and a blank value is unset.
+    #[test]
+    fn a_bad_mode_or_preset_is_only_an_error_when_it_is_used() {
+        assert!(mode_and_preset(value("bogus"), None, true, false, false).is_err());
+        assert!(mode_and_preset(None, value("bogus"), true, false, false).is_err());
+        assert_eq!(
+            mode_and_preset(value("bogus"), value("bogus"), false, false, false),
+            Ok((Mode::Quality, 0))
+        );
+        // Frame generation alone keeps the scene at the output's size.
+        assert_eq!(
+            mode_and_preset(value("bogus"), value("bogus"), false, true, false),
+            Ok((Mode::Dlaa, 0))
+        );
+        // The FSR path uses the mode like DLSS does.
+        assert!(mode_and_preset(value("bogus"), None, false, false, true).is_err());
+        assert_eq!(
+            mode_and_preset(value("balanced"), value("k"), false, false, true),
+            Ok((Mode::Balanced, 11))
+        );
+        // Empty and blank name nothing.
+        assert_eq!(
+            mode_and_preset(value(""), value(" "), true, false, false),
+            Ok((Mode::Quality, 0))
+        );
+        assert_eq!(
+            mode_and_preset(value(" "), value(""), false, true, false),
+            Ok((Mode::Dlaa, 0))
+        );
     }
 }

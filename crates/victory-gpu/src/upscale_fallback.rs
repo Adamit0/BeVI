@@ -199,10 +199,10 @@ pub(crate) fn record(
     true
 }
 
-/// The upscaling `up` done by the pass at its place in the title's list,
-/// as DLSS would take it (inputs prepared, the output marked written on the
-/// host). Whether it was put there.
-pub fn upscale(up: &Upscale) -> bool {
+/// The upscaling `up` done by the pass on `host_list`, as DLSS would take it
+/// (inputs prepared, the output marked written on the host). Whether it was
+/// put there.
+pub(crate) fn record_on(host_list: &crate::host::HostList, up: &Upscale) -> bool {
     let (colour, output) = (up.resources[COLOUR].0, up.resources[OUTPUT].0);
     if colour.is_null() || output.is_null() || up.camera.render.contains(&0) || up.camera.output.contains(&0) {
         return false;
@@ -211,34 +211,40 @@ pub fn upscale(up: &Upscale) -> bool {
         return false;
     }
     let (render, size) = (up.camera.render, up.camera.output);
-    // Addresses, to go to the thread the list is recorded on.
-    let (colour_at, output_at) = (colour as usize, output as usize);
-    crate::list::external(
-        up.list,
-        Box::new(move |host_list| {
-            let (colour, output) = (colour_at as *const crate::object::Object, output_at as *const crate::object::Object);
-            let Some(host) = crate::host::host() else { return false };
-            const SHADER_READ: u32 = 0x40; // non-pixel shader resource
-            const UNORDERED: u32 = 0x8;
-            if crate::external::prepare_input(host_list, colour).is_none() {
-                return false;
-            }
-            let Some((source, read)) = crate::external::host_texture(host_list, colour, SHADER_READ) else { return false };
-            let Some((target, write)) = crate::external::host_texture(host_list, output, UNORDERED) else { return false };
-            if read & SHADER_READ == 0 || write != UNORDERED {
-                return false;
-            }
-            if !record(host, &host_list.list, &source, render, &target, size) {
-                return false;
-            }
-            crate::external::output_written(output);
-            let n = RAN.fetch_add(1, Relaxed) + 1;
-            if n == 1 || n.is_power_of_two() {
-                tracing::info!(n, ?render, ?size, "fallback upscaling (bilinear) where DLSS took none and the title's own cannot run");
-            }
-            true
-        }),
-    )
+    let Some(host) = crate::host::host() else { return false };
+    const SHADER_READ: u32 = 0x40; // non-pixel shader resource
+    const UNORDERED: u32 = 0x8;
+    if crate::external::prepare_input(host_list, colour).is_none() {
+        return false;
+    }
+    let Some((source, read)) = crate::external::host_texture(host_list, colour, SHADER_READ) else { return false };
+    let Some((target, write)) = crate::external::host_texture(host_list, output, UNORDERED) else { return false };
+    if read & SHADER_READ == 0 || write != UNORDERED {
+        return false;
+    }
+    if !record(host, &host_list.list, &source, render, &target, size) {
+        return false;
+    }
+    crate::external::output_written(output);
+    let n = RAN.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(n, ?render, ?size, "fallback upscaling (bilinear) where DLSS took none and the title's own cannot run");
+    }
+    true
+}
+
+/// The upscaling `up` done by the pass at its place in the title's list,
+/// as DLSS would take it ([`record_on`]). Whether it was put there.
+pub fn upscale(up: &Upscale) -> bool {
+    let (colour, output) = (up.resources[COLOUR].0, up.resources[OUTPUT].0);
+    if colour.is_null() || output.is_null() || up.camera.render.contains(&0) || up.camera.output.contains(&0) {
+        return false;
+    }
+    if !crate::resource::is_resource(colour) || !crate::resource::is_resource(output) {
+        return false;
+    }
+    let up = *up;
+    crate::list::external(up.list, Box::new(move |host_list| record_on(host_list, &up)))
 }
 
 #[cfg(all(test, feature = "diagnostics"))]

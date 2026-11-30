@@ -262,12 +262,20 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         let mut fitted = asked;
         fitted.max_render = render;
         fitted.max_output = output;
-        // SAFETY: the title's description, rewritten for the call and put
-        // back; the chain is passed as the title gave it.
-        unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
-        let code = call(desc);
-        // SAFETY: as above.
-        unsafe { upscale.cast::<CreateUpscale>().write(asked) };
+        let code = if desc == upscale.cast::<Header>() {
+            // The upscale description is the first of the chain: pass a
+            // local copy of it (the title's may be read-only) that keeps
+            // the same next.
+            call(std::ptr::from_mut(&mut fitted).cast::<Header>())
+        } else {
+            // SAFETY: the title's description, rewritten for the call and
+            // put back; the chain is passed as the title gave it.
+            unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
+            let code = call(desc);
+            // SAFETY: as above.
+            unsafe { upscale.cast::<CreateUpscale>().write(asked) };
+            code
+        };
         tracing::info!(
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
@@ -368,6 +376,19 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
+        Taken::Noted if created.clamped => {
+            // The context was made at the shipping FSR4's size: the title's
+            // own upscaling at the size asked would read past its tables.
+            // A plain upscaling keeps the picture moving, as for a dispatch
+            // DLSS refused.
+            refused("frame generation only noted an upscaling on a context made smaller than asked");
+            if victory_gpu::upscale_fallback::upscale(&up) {
+                once!(warn, "FidelityFX: frame generation noted an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
+            } else {
+                once!(warn, "FidelityFX: frame generation noted an upscaling on a context made smaller than asked; none ran");
+            }
+            OK
+        }
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
