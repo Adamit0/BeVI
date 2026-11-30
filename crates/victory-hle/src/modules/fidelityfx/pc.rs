@@ -342,14 +342,16 @@ pub(super) fn destroy(slot: *mut *mut c_void) -> Option<u32> {
 
 pub(super) fn call(slot: *mut *mut c_void, desc: *mut Header, query: bool) -> Option<u32> {
     let api = API.get()?;
-    // Device queries use Xbox device pointers and are handled by the original loader.
+    let (_, context) = get(slot)?;
+    // Device queries use Xbox device pointers and are handled by the original
+    // loader. A context the PC library owns must not be given to it, so such
+    // a query is refused here instead.
     if query
         && unsafe { desc.as_ref() }
             .is_some_and(|header| matches!(header.kind, GET_VERSIONS | QUERY_MEMORY_USAGE))
     {
-        return None;
+        return Some(PARAMETER);
     }
-    let (_, context) = get(slot)?;
     let handle = context.handle.lock().unwrap_or_else(|e| e.into_inner());
     let mut handle = *handle as *mut c_void;
     let call = if query { api.query } else { api.configure };
@@ -393,17 +395,18 @@ impl Dispatch {
 pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32> {
     let api = API.get()?;
     let (key, context) = get(slot)?;
-    // SAFETY: an existing title context and a description supplied by its caller.
-    let Some(header) = (unsafe { desc.as_ref() }) else {
+    // The upscale dispatch is found the same way the creation description is;
+    // a lone one is the PC upscaler's, while one with a next runs a plain
+    // upscaling at its place.
+    let Some(header) = find(desc, DISPATCH_UPSCALE) else {
+        // The context is the PC library's: the title's own function must not
+        // be given it.
         return Some(PARAMETER);
     };
-    if header.kind != DISPATCH_UPSCALE {
-        return Some(PARAMETER);
-    }
-    // SAFETY: the checked descriptor type begins with DispatchUpscale.
-    let mut desc = unsafe { desc.cast::<DispatchUpscale>().read() };
+    // SAFETY: the found descriptor type begins with DispatchUpscale.
+    let mut desc = unsafe { header.cast::<DispatchUpscale>().read() };
     let up = upscale(&desc, &context.created, key);
-    if !header.next.is_null() {
+    if !desc.header.next.is_null() {
         // The PC upscaler takes a lone description; a plain upscaling can
         // still run at its place.
         victory_gpu::upscale_fallback::upscale(&up);
