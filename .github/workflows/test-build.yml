@@ -1,0 +1,53 @@
+# Test build of this branch: victory.exe as the README builds it, and the tests. For the fork's testers, not for upstream.
+name: Test build
+
+on:
+  push:
+    branches: [test/dlss]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Starts
+        run: target\diag\victory.exe --help
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out\target\diag | Out-Null
+          Copy-Item target\diag\victory.exe out\target\diag
+          Copy-Item -Recurse scripts, docs out
+          Copy-Item README.md, LICENSE, victory.example.toml out
+          "Built from https://github.com/${{ github.repository }}/tree/${{ github.sha }}" | Out-File out\SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bevi-dlss-test
+          path: out
+          if-no-files-found: error
+          retention-days: 14
+
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Every crate's tests run even when one fails.
+      - run: cargo test --workspace --locked --no-fail-fast
