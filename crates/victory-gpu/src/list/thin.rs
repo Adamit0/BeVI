@@ -81,7 +81,7 @@ impl Front {
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
-            recording.abandoned.store(true, Release);
+            recording.let_go();
         }
         drop_external(&self.words);
         self.words.clear();
@@ -283,6 +283,26 @@ impl Recording {
         }
     }
 
+    /// It is let go of: a recording never submitted is not run any further.
+    /// The lock is the one work of ours holds across its last look
+    /// ([`Self::live`]), so letting go waits for work under way.
+    fn let_go(&self) {
+        let _inner = held(&self.inner);
+        self.abandoned.store(true, Release);
+    }
+
+    /// Runs `f` as work of ours unless it was let go of, with the recording
+    /// held so that it cannot be until `f` returns; false if it was (then
+    /// `f` is not run).
+    fn live(&self, f: impl FnOnce()) -> bool {
+        let _inner = held(&self.inner);
+        if self.abandoned.load(Acquire) {
+            return false;
+        }
+        f();
+        true
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
     }
@@ -317,7 +337,7 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(back, &chunk, self);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -778,17 +798,18 @@ extern "system" fn copy_texture_region_x(
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+/// closed it. Once `recording` was let go of only what must not be lost is
+/// done.
+fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
-    let mut skip = left();
+    let mut skip = recording.abandoned.load(Acquire);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
         if calls % 64 == 0 {
-            skip = left();
+            skip = recording.abandoned.load(Acquire);
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -801,11 +822,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
-            // Re-read right before: a recording let go of while this chunk
-            // was translated drops the work unrun.
-            if !left() {
-                super::run_external(list, work);
-            }
+            // Taken under the recording's lock: one let go of while this
+            // chunk was translated drops the work unrun, and letting it go
+            // waits for work already under way.
+            recording.live(|| super::run_external(list, work));
             continue;
         }
         if skip && op != CLOSE && op != RESET {
@@ -1051,15 +1071,58 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = translate(std::ptr::null(), &s, || true);
+        let recording = Recording::new(0);
+        recording.abandoned.store(true, Release);
+        let (calls, closed) = translate(std::ptr::null(), &s, &recording);
         assert_eq!((calls, closed), (3, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
+        recording.abandoned.store(false, Release);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!(translate(std::ptr::null(), &s, &recording), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
+    }
+
+    /// Work of ours holds its recording from the last look through the work:
+    /// letting go waits for it, and no work starts once it was let go of.
+    #[test]
+    fn work_holds_its_recording() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let recording = Arc::new(Recording::new(0));
+        let (under_way, work_started) = mpsc::channel();
+        let (go_on, release) = mpsc::channel::<()>();
+        let (done, let_go_done) = mpsc::channel();
+        let r = recording.clone();
+        let worker = std::thread::spawn(move || {
+            r.live(|| {
+                under_way.send(()).unwrap();
+                release.recv().unwrap();
+            })
+        });
+        work_started.recv().unwrap();
+        // The recording's lock is held while the work runs.
+        assert!(recording.inner.try_lock().is_err());
+        let r = recording.clone();
+        let (about, about_to) = mpsc::channel();
+        let leaver = std::thread::spawn(move || {
+            about.send(()).unwrap();
+            r.let_go();
+            done.send(()).unwrap();
+        });
+        about_to.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(let_go_done.try_recv().is_err(), "letting go did not wait for the work");
+        assert!(!recording.abandoned.load(Acquire));
+        go_on.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        let_go_done.recv().unwrap();
+        leaver.join().unwrap();
+        assert!(recording.abandoned.load(Acquire));
+        // And no work starts once it was let go of.
+        assert!(!recording.live(|| panic!("work ran on a recording let go of")));
     }
 
     /// A view's record is the one at the call, also if its slot is written
