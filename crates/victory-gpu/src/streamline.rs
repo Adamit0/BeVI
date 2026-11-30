@@ -1356,7 +1356,7 @@ pub fn check(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
             });
-            host.present_planes(&base, 0, None, frame);
+            host.present(&base, 0, frame);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         crate::host::settle_for_fence();
