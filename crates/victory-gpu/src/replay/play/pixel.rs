@@ -488,7 +488,7 @@ impl Player {
 
     /// The commands that copy the texels of `spots` to [`PROBE`] from `first`
     /// on; `copied`: a copy to them went before.
-    #[allow(clippy::too_many_arguments)] // each argument is a distinct part of the copy
+    #[allow(clippy::too_many_arguments)] // what the two copies need, kept apart
     fn take(
         &self,
         spots: &[Spot],
