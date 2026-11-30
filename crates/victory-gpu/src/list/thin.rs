@@ -83,6 +83,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_external(&self.words);
         self.words.clear();
     }
 
@@ -338,6 +339,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drop_external(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             #[cfg(feature = "diagnostics")]
@@ -797,8 +801,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
-            // (A recording let go of drops it unrun.)
-            if !skip {
+            // Re-read right before: a recording let go of while this chunk
+            // was translated drops the work unrun.
+            if !left() {
                 super::run_external(list, work);
             }
             continue;
@@ -887,6 +892,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
     }
     (calls, closed)
+}
+
+/// Drops the work of ours (`EXTERNAL`) a stream still holds, for a stream
+/// never translated: the words have the calls' own layout, only read here.
+fn drop_external(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == EXTERNAL && len >= 1 {
+            // SAFETY: made by `put_external`, named once, never run.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut super::External) });
+        }
+        i += 1 + len;
+    }
 }
 
 /// The table of a list whose calls are written down: that of the others with

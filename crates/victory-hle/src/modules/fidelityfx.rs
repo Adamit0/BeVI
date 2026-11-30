@@ -251,13 +251,28 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     };
     // SAFETY: an upscaler description, by its type.
     let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
-    if pc::active() && !streamline::upscaling() {
-        return pc::create(context, asked, memory);
+    let pc_path = pc::active() && !streamline::upscaling();
+    if pc_path {
+        let code = pc::create(context, asked, memory);
+        if code == OK && !context.is_null() {
+            return code;
+        }
+        if context.is_null() {
+            return code;
+        }
+        // The title ignores the failed code and divides by zero at its first
+        // upscaling: its own context is made below, at the sizes its shipping
+        // FSR4 accepts, recorded as clamped so dispatches take the plain
+        // upscaling ([`ffxDispatch`]).
     }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    let shipping = if pc_path {
+        Some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
+    } else {
+        streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten()
+    };
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -283,7 +298,8 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
             made_render = ?fitted.max_render,
             made_output = ?fitted.max_output,
             code,
-            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS upscales to the size asked"
+            dlss = streamline::upscaling(),
+            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; the size asked is served by DLSS or a plain upscaling"
         );
         code
     } else {
@@ -314,7 +330,13 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     if !context.is_null() {
         // SAFETY: the title passes its context.
         let handle = unsafe { *context } as usize;
-        if contexts(|c| c.remove(&handle)).is_some() {
+        let (removed, last) = contexts(|c| {
+            let removed = c.remove(&handle).is_some();
+            (removed, c.is_empty())
+        });
+        // One DLSS viewport serves every context: its resources go only with
+        // the last one, or a context still in use would lose them.
+        if removed && last {
             streamline::upscaler_destroyed(handle);
         }
     }
@@ -382,8 +404,15 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             // own upscaling at the size asked would read past its tables.
             // A plain upscaling keeps the picture moving, as for a dispatch
             // DLSS refused.
-            refused("frame generation only noted an upscaling on a context made smaller than asked");
-            if victory_gpu::upscale_fallback::upscale(&up) {
+            let ran = victory_gpu::upscale_fallback::upscale(&up);
+            if ran {
+                streamline::clamped_fallback();
+            }
+            refused(
+                "frame generation only noted an upscaling on a context made smaller than asked",
+                if ran { "a plain (bilinear) upscaling runs" } else { "no upscaling runs" },
+            );
+            if ran {
                 once!(warn, "FidelityFX: frame generation noted an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
             } else {
                 once!(warn, "FidelityFX: frame generation noted an upscaling on a context made smaller than asked; none ran");
@@ -397,8 +426,12 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             // upscaling (bilinear, `victory_gpu::upscale_fallback`) keeps
             // the picture moving; where even that cannot run, none does and
             // the output keeps the last frame.
-            refused(why);
-            if victory_gpu::upscale_fallback::upscale(&up) {
+            let ran = victory_gpu::upscale_fallback::upscale(&up);
+            if ran {
+                streamline::clamped_fallback();
+            }
+            refused(why, if ran { "a plain (bilinear) upscaling runs" } else { "no upscaling runs" });
+            if ran {
                 once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
             } else {
                 once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
@@ -407,19 +440,19 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
         Taken::No(why) => {
             streamline::forwarded();
-            refused(why);
+            refused(why, "the title's own upscaling runs");
             own()
         }
     }
 }
 
-/// Each reason the title's own upscaling ran instead, once.
-fn refused(why: &'static str) {
+/// Each reason a dispatch was not DLSS's, once, with what ran instead.
+fn refused(why: &'static str, outcome: &'static str) {
     static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&why) {
         seen.push(why);
-        tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
+        tracing::warn!("FidelityFX: {outcome}: {why}");
     }
 }
 

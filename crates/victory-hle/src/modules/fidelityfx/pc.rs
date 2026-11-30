@@ -397,12 +397,18 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
     let Some(header) = (unsafe { desc.as_ref() }) else {
         return Some(PARAMETER);
     };
-    if header.kind != DISPATCH_UPSCALE || !header.next.is_null() {
+    if header.kind != DISPATCH_UPSCALE {
         return Some(PARAMETER);
     }
     // SAFETY: the checked descriptor type begins with DispatchUpscale.
     let mut desc = unsafe { desc.cast::<DispatchUpscale>().read() };
     let up = upscale(&desc, &context.created, key);
+    if !header.next.is_null() {
+        // The PC upscaler takes a lone description; a plain upscaling can
+        // still run at its place.
+        victory_gpu::upscale_fallback::upscale(&up);
+        return Some(OK);
+    }
     desc.list = null_mut();
     for resource in &mut desc.resources {
         resource.resource = null_mut();
@@ -411,7 +417,12 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
     let queued = streamline::record_host_upscale(up, move |list, textures| {
         dispatch.record(api, &context, list, textures)
     });
-    Some(if queued { OK } else { PARAMETER })
+    if !queued {
+        // A texture was in a state the PC upscaler cannot take: a plain
+        // upscaling at the dispatch's place keeps the picture moving.
+        victory_gpu::upscale_fallback::upscale(&up);
+    }
+    Some(OK)
 }
 
 #[cfg(test)]

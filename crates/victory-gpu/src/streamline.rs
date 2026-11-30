@@ -84,7 +84,7 @@ pub struct Asked {
 
 impl Asked {
     /// The switches; an unknown mode or preset name is an error where DLSS
-    /// or the FSR path uses it.
+    /// or an FSR path uses it.
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
@@ -94,14 +94,18 @@ impl Asked {
             var("VICTORY_DLSS_MODE"),
             var("VICTORY_DLSS_PRESET"),
             dlss,
-            on("VICTORY_FSR_PATH"),
+            // The FSR path and the PC FSR upscaler use the mode too.
+            on("VICTORY_FSR_PATH") || on("VICTORY_PC_FSR"),
         )?;
         Ok(Asked {
             dlss,
             framegen,
             mode,
             preset,
-            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+            // An empty or blank folder names nothing, as if it were unset.
+            dir: var("VICTORY_STREAMLINE_DIR")
+                .filter(|v| !v.trim().is_empty())
+                .map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
@@ -117,8 +121,9 @@ impl Asked {
 }
 
 /// `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET`: validated only when DLSS
-/// or the FSR path uses them, so a bad value is no error with both off; a
-/// blank value names nothing, as if it were unset.
+/// or an FSR path (the title's or the PC upscaler) uses them, so a bad value
+/// is no error with all off; a blank value names nothing, as if it were
+/// unset.
 fn mode_and_preset(
     mode: Option<String>,
     preset: Option<String>,
@@ -306,6 +311,9 @@ fn calls() -> std::sync::MutexGuard<'static, Calls> {
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
+/// Dispatches on a context made smaller than asked that took the plain
+/// (bilinear) upscaling ([`clamped_fallback`]).
+static CLAMPED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -366,7 +374,11 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     verify_signature(&path)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
-    let dir_wide: Vec<u16> = wide(&asked.dir);
+    // The folder Streamline is given, absolute as the interposer's path is
+    // (a relative VICTORY_STREAMLINE_DIR would otherwise be resolved from
+    // Streamline's own working folder).
+    let dir = path.parent().ok_or_else(|| format!("{INTERPOSER} has no folder"))?;
+    let dir_wide: Vec<u16> = wide(dir);
     let paths = [dir_wide.as_ptr()];
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
@@ -659,11 +671,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            // Only while frame generation is on: ready but off, Reflex's
-            // pacing put our submitting thread to sleep in the present
-            // (about a sixth of its time), with the card idle behind it.
-            set_reflex(&functions, true);
-            calls().reflex_on = true;
+            // Reflex stays off here: [`present_begins`] turns it on only on
+            // presents frame generation runs (on otherwise, its pacing put
+            // our submitting thread to sleep with the card idle behind it).
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
@@ -881,6 +891,12 @@ pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
 }
 
+/// A dispatch on a context made smaller than asked took the plain (bilinear)
+/// upscaling ([`crate::upscale_fallback`]).
+pub fn clamped_fallback() {
+    CLAMPED.fetch_add(1, Relaxed);
+}
+
 /// The selected host device, shared with the title-facing PC upscaler.
 pub fn host_upscale_device() -> Option<usize> {
     crate::host::host().map(|host| host.device.as_raw() as usize)
@@ -923,6 +939,10 @@ pub fn record_host_upscale(
         }
         if record(host.list.as_raw(), textures) {
             crate::external::output_written(up.resources[OUTPUT].0);
+        } else {
+            // The SDK refused the dispatch: a plain upscaling at its place
+            // keeps the picture moving.
+            crate::upscale_fallback::record_on(host, up);
         }
         // The SDK may have changed bindings before reporting a dispatch error.
         true
@@ -1065,6 +1085,16 @@ enum Evaluated {
     FailedLate,
 }
 
+/// A failed upscaling is warned of the first time and then at powers of two:
+/// one that fails every frame would otherwise fill the log.
+fn failed_warning(id: u64, why: &str) {
+    static WARNED: AtomicU64 = AtomicU64::new(0);
+    let n = WARNED.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::warn!(id, n, "DLSS: the upscaling was not recorded: {why} (a plain upscaling is recorded where it can)");
+    }
+}
+
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now).
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
@@ -1072,7 +1102,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
-        tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+        failed_warning(id, why);
         Evaluated::Failed
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
@@ -1101,7 +1131,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
         Err(RecordFailure::Before(why)) => return fail(&why),
         Err(RecordFailure::Evaluated(why)) => {
             FAILED.fetch_add(1, Relaxed);
-            tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+            failed_warning(id, &why);
             return Evaluated::FailedLate;
         }
     };
@@ -2087,14 +2117,15 @@ fn past_budget(count: u64, frames: f64) -> String {
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     let Some(plan) = PLAN.get() else { return };
-    let [done, failed, forwarded, on, off, shown, over_budget] =
-        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
-    if plan.dlss || forwarded > 0 {
+    let [done, failed, forwarded, clamped, on, off, shown, over_budget] =
+        [&EVALUATED, &FAILED, &FORWARDED, &CLAMPED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
+    if plan.dlss || forwarded > 0 || clamped > 0 {
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX, {:.2} on a context made smaller than asked by a plain (bilinear) upscaling ({} by DLSS so far){}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
+            clamped as f64 / frames,
             EVALUATED_ALL.load(Relaxed),
             past_budget(over_budget, frames)
         );
