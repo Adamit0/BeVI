@@ -1033,6 +1033,26 @@ fn high_performance_adapter() -> Option<IDXGIAdapter1> {
     }
 }
 
+/// The adapter the host device is made on, its name and LUID, for
+/// Streamline's feature probe: the one [`high_performance_adapter`] chooses,
+/// or the first (the default a device made with no adapter named is on).
+pub(crate) fn device_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    let adapter = match high_performance_adapter() {
+        Some(adapter) => adapter,
+        // SAFETY: plain DXGI queries.
+        None => unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            factory.EnumAdapters1(0).ok()?
+        },
+    };
+    // SAFETY: a live adapter.
+    unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+    }
+}
+
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {

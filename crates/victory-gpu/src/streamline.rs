@@ -15,8 +15,8 @@
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
 //!   the latency markers Frame Generation needs (Reflex on while it is).
-//!   Needs the line of submissions (`VICTORY_THIN=1` or
-//!   `VICTORY_ASYNC_SUBMIT=1`).
+//!   Needs DLSS (`VICTORY_DLSS=1`) and the line of submissions
+//!   (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default [`DEFAULT_DIR`]).
 //!
@@ -94,7 +94,6 @@ impl Asked {
             var("VICTORY_DLSS_MODE"),
             var("VICTORY_DLSS_PRESET"),
             dlss,
-            framegen,
             on("VICTORY_FSR_PATH"),
         )?;
         Ok(Asked {
@@ -124,7 +123,6 @@ fn mode_and_preset(
     mode: Option<String>,
     preset: Option<String>,
     dlss: bool,
-    framegen: bool,
     fsr_path: bool,
 ) -> Result<(Mode, u32), String> {
     let validate = dlss || fsr_path;
@@ -132,8 +130,6 @@ fn mode_and_preset(
         Some(name) if validate => Mode::from_name(&name).ok_or_else(|| {
             format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
         })?,
-        // Frame generation alone keeps the scene at the output's size.
-        _ if framegen && !dlss => Mode::Dlaa,
         _ => Mode::Quality,
     };
     let preset = match preset.filter(|v| !v.trim().is_empty()) {
@@ -328,15 +324,29 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
+/// Frame generation needs DLSS: without it, the title's FidelityFX path is
+/// patched at full size, where its shipping FSR4 refuses the context and the
+/// title divides by zero ([`init`] says so once).
+fn framegen_on(framegen: bool, dlss: bool) -> bool {
+    framegen && dlss
+}
+
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
 /// once, before the host device is made (`crate::host::host`) and before the
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
 pub fn init(asked: &Asked) -> Available {
+    if asked.framegen && !asked.dlss {
+        tracing::warn!(
+            "DLSS Frame Generation needs DLSS (VICTORY_DLSS=1): frame generation stays off"
+        );
+    }
+    let mut asked = asked.clone();
+    asked.framegen = framegen_on(asked.framegen, asked.dlss);
     if !asked.any() {
         return Available::default();
     }
-    match load_and_init(asked, true) {
+    match load_and_init(&asked, true) {
         Ok(available) => available,
         Err(why) => {
             tracing::warn!(
@@ -403,7 +413,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if code != 0 {
         return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
     }
-    let adapter = default_adapter();
+    let adapter = crate::host::device_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
     let supported = |feature: u32| -> Result<(), String> {
         let Some(luid) = luid else { return Err("no adapter".into()) };
@@ -418,9 +428,13 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
     };
     let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl);
+    // DLSS asked for but not there: the title's path is not patched for frame
+    // generation alone (its shipping FSR4 refuses the sizes).
     let framegen = framegen_asked
+        && (dlss || !asked.dlss)
         && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
-        && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
+        && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl)
+        && report("PCL", abi::FEATURE_PCL, supported(abi::FEATURE_PCL), sl);
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
@@ -496,19 +510,6 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
-}
-
-/// The adapter a device made with no adapter named is on (the first), its
-/// name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    // SAFETY: plain DXGI queries.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
-    }
 }
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
@@ -817,9 +818,9 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 }
 
 /// The upscaling `up` asked for on the title's thread: DLSS records it at
-/// this place of the title's list instead (or, with frame generation alone,
-/// its inputs are noted there for the present); the title's own runs
-/// otherwise.
+/// this place of the title's list instead (or, with frame generation on and
+/// DLSS not ready, its inputs are noted there for the present); the title's
+/// own runs otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
     let Some(plan) = PLAN.get() else {
         return Taken::No("Streamline is not loaded");
@@ -946,12 +947,22 @@ pub fn host_upscaler() -> Option<String> {
     HOST_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Whether an upscaling gives DLSS texture `i`: it is there, its reactive
+/// mask is asked for, and an exposure texture only without the title's auto
+/// exposure.
+fn used_texture(i: usize, resource: *const Object, flags: u32, reactive: bool) -> bool {
+    !resource.is_null()
+        && (i != REACTIVE || reactive)
+        && (i != EXPOSURE || flags & plan::FFX_AUTO_EXPOSURE == 0)
+}
+
 /// What an upscaling's textures must be for DLSS, checked on the title's
 /// thread (the title's own runs if not): host textures, in states they can
 /// be in.
 fn validate(up: &Upscale) -> Result<(), &'static str> {
+    let reactive = PLAN.get().is_some_and(|p| p.asked.reactive);
     for (i, &(resource, state)) in up.resources.iter().enumerate() {
-        if resource.is_null() || i == 5 {
+        if i == 5 || !used_texture(i, resource, up.camera.flags, reactive) {
             continue;
         }
         if !crate::resource::is_resource(resource) {
@@ -975,9 +986,11 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
-    else {
+    let (depth, motion) = (up.resources[DEPTH].0, up.resources[MOTION].0);
+    if !crate::resource::is_resource(depth) || !crate::resource::is_resource(motion) {
+        return;
+    }
+    let (Some(depth), Some(motion)) = (crate::resource::host_copy(depth), crate::resource::host_copy(motion)) else {
         return;
     };
     let mut pending = pending();
@@ -1064,11 +1077,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
     // title-written textures, depth twins), then in the states DLSS is told.
-    let used = |i: usize| {
-        !up.resources[i].0.is_null()
-            && (i != REACTIVE || plan.asked.reactive)
-            && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
-    };
+    let used = |i: usize| used_texture(i, up.resources[i].0, camera.flags, plan.asked.reactive);
     let mut textures: Textures = Default::default();
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if !used(i) {
@@ -2109,6 +2118,31 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+mod used_tests {
+    use super::{EXPOSURE, REACTIVE, framegen_on, plan, used_texture};
+
+    #[test]
+    fn only_the_textures_dlss_uses_are_used() {
+        let present = std::ptr::dangling::<super::Object>();
+        let absent = std::ptr::null();
+        assert!(used_texture(0, present, 0, true));
+        assert!(!used_texture(0, absent, 0, true));
+        assert!(used_texture(REACTIVE, present, 0, true));
+        assert!(!used_texture(REACTIVE, present, 0, false));
+        assert!(used_texture(EXPOSURE, present, 0, true));
+        assert!(!used_texture(EXPOSURE, present, plan::FFX_AUTO_EXPOSURE, true));
+    }
+
+    #[test]
+    fn frame_generation_needs_dlss() {
+        assert!(framegen_on(true, true));
+        assert!(!framegen_on(true, false));
+        assert!(!framegen_on(false, true));
+        assert!(!framegen_on(false, false));
+    }
+}
+
+#[cfg(test)]
 mod budget_tests {
     use super::{OUT_OF_VRAM, abi, evaluated, past_budget};
 
@@ -2139,31 +2173,22 @@ mod asked_tests {
     /// them; otherwise the defaults, and a blank value is unset.
     #[test]
     fn a_bad_mode_or_preset_is_only_an_error_when_it_is_used() {
-        assert!(mode_and_preset(value("bogus"), None, true, false, false).is_err());
-        assert!(mode_and_preset(None, value("bogus"), true, false, false).is_err());
+        assert!(mode_and_preset(value("bogus"), None, true, false).is_err());
+        assert!(mode_and_preset(None, value("bogus"), true, false).is_err());
         assert_eq!(
-            mode_and_preset(value("bogus"), value("bogus"), false, false, false),
+            mode_and_preset(value("bogus"), value("bogus"), false, false),
             Ok((Mode::Quality, 0))
         );
-        // Frame generation alone keeps the scene at the output's size.
-        assert_eq!(
-            mode_and_preset(value("bogus"), value("bogus"), false, true, false),
-            Ok((Mode::Dlaa, 0))
-        );
         // The FSR path uses the mode like DLSS does.
-        assert!(mode_and_preset(value("bogus"), None, false, false, true).is_err());
+        assert!(mode_and_preset(value("bogus"), None, false, true).is_err());
         assert_eq!(
-            mode_and_preset(value("balanced"), value("k"), false, false, true),
+            mode_and_preset(value("balanced"), value("k"), false, true),
             Ok((Mode::Balanced, 11))
         );
         // Empty and blank name nothing.
         assert_eq!(
-            mode_and_preset(value(""), value(" "), true, false, false),
+            mode_and_preset(value(""), value(" "), true, false),
             Ok((Mode::Quality, 0))
-        );
-        assert_eq!(
-            mode_and_preset(value(" "), value(""), false, true, false),
-            Ok((Mode::Dlaa, 0))
         );
     }
 }

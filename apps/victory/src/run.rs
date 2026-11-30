@@ -39,6 +39,16 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// Whether `VICTORY_FSR_PATH=1` without DLSS must be left out: the title's
+/// shipping FSR4 has only its Series S tables (1280x720 in, 1920x1080 out),
+/// and on Series X at any other size its context fails and the title divides
+/// by zero. (`fidelityfx` makes those sizes for DLSS; Series S runs the path
+/// stock.)
+#[cfg(any(windows, test))]
+fn fsr_path_refused(console: Console, render: [u32; 2], output: [u32; 2]) -> bool {
+    matches!(console, Console::SeriesX) && (render, output) != ([1280, 720], [1920, 1080])
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -73,10 +83,44 @@ pub fn run(
         && !available.dlss
         && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
         && victory_hle::modules::fidelityfx::init_pc_from_env();
+    // A 1440p output (DexNom's native_1440p.rs), drawn at 1440p, or smaller
+    // and scaled up: `VICTORY_RENDER_1080P=1`, or `VICTORY_RENDER_HEIGHT` 1080,
+    // 900 or 720 (which wins).
+    let render_height = match std::env::var("VICTORY_RENDER_HEIGHT").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(h @ (720 | 900 | 1080)) => Some(h),
+        Some(h) => anyhow::bail!("VICTORY_RENDER_HEIGHT={h}: 720, 900 or 1080"),
+        None => (std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1")).then_some(1080),
+    };
+    let use_1440p = render_height.is_some() || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
-    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    let mut fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    if fsr_path && !available.dlss && !pc_fsr {
+        // The title's shipping FSR4 only has its Series S tables (1280x720
+        // in, 1920x1080 out). With DLSS on, `fidelityfx` makes the context at
+        // those sizes; without it, on Series X at any other size the context
+        // fails and the title divides by zero.
+        let output = if use_1440p {
+            [native_1440p::WIDTH, native_1440p::HEIGHT]
+        } else {
+            std::env::var("VICTORY_DISPLAY_MODE")
+                .ok()
+                .and_then(|v| {
+                    let (w, h) = v.trim().split_once(['x', 'X'])?;
+                    Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+                })
+                .unwrap_or([3840, 2160])
+        };
+        let render = asked.mode.render_size(output);
+        if fsr_path_refused(console, render, output) {
+            println!(
+                "upscaling      VICTORY_FSR_PATH=1 is left out on Series X at {}x{}: the title's FSR4 only has its Series S tables (1280x720 to 1920x1080), so its context fails and the title divides by zero; the title's own renderer runs",
+                render[0], render[1]
+            );
+            fsr_path = false;
+        }
+    }
     let upscaler = (available.dlss || available.framegen || pc_fsr || fsr_path).then_some(asked.mode);
     if pc_fsr {
         let version = victory_hle::streamline::host_upscaler().unwrap_or_else(|| "?".to_owned());
@@ -105,15 +149,7 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    // A 1440p output (DexNom's native_1440p.rs), drawn at 1440p, or smaller
-    // and scaled up: `VICTORY_RENDER_1080P=1`, or `VICTORY_RENDER_HEIGHT` 1080,
-    // 900 or 720 (which wins).
-    let render_height = match std::env::var("VICTORY_RENDER_HEIGHT").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-        Some(h @ (720 | 900 | 1080)) => Some(h),
-        Some(h) => anyhow::bail!("VICTORY_RENDER_HEIGHT={h}: 720, 900 or 1080"),
-        None => (std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1")).then_some(1080),
-    };
-    let image = if render_height.is_some() || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") {
+    let image = if use_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "a 1440p output needs the Series X mode");
         if upscaler.is_some() {
             match render_height {
@@ -644,6 +680,19 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod fsr_path_tests {
+    use super::fsr_path_refused;
+    use crate::Console;
+
+    #[test]
+    fn fsr_path_is_refused_only_on_series_x_off_the_shipping_size() {
+        assert!(!fsr_path_refused(Console::SeriesX, [1280, 720], [1920, 1080]));
+        assert!(fsr_path_refused(Console::SeriesX, [2560, 1440], [3840, 2160]));
+        assert!(!fsr_path_refused(Console::SeriesS, [2560, 1440], [3840, 2160]));
     }
 }
 

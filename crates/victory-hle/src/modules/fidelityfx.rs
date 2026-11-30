@@ -6,9 +6,10 @@
 //! which call the title's own DLL for everything except an upscale dispatch
 //! DLSS takes: DLSS then records the upscaling at that place of the title's
 //! command list instead, from the same textures into the same output. With
-//! frame generation alone the title's own upscaling runs and its depth and
-//! motion vectors are noted for the present. Without either switch, or
-//! without Streamline, the imports are bound as before.
+//! frame generation on and DLSS not taking the dispatch, the title's own
+//! upscaling runs and its depth and motion vectors are noted for the present.
+//! Without either switch, or without Streamline, the imports are bound as
+//! before.
 //!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
