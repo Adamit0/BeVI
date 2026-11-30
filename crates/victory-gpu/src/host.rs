@@ -892,25 +892,27 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        // Diagnostics: the software adapter, on which a shader's wild access
-        // is an access violation in this process (a crash report with the
-        // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
-            let adapter = warp_adapter()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            tracing::info!("host device on the software adapter (WARP)");
-        } else {
-            match high_performance_adapter() {
-                Some(adapter) => {
-                    let name = adapter
-                        .GetDesc1()
-                        .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
-                        .unwrap_or_default();
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-                    tracing::info!(adapter = %name, "host device on the high-performance GPU");
-                }
-                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        let (choice, adapter) = chosen_adapter()?;
+        match adapter {
+            // Diagnostics: the software adapter, on which a shader's wild
+            // access is an access violation in this process (a crash report
+            // with the address and instruction) instead of a GPU fault and
+            // driver reset.
+            Some(adapter) if choice == AdapterChoice::Software => {
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                tracing::info!("host device on the software adapter (WARP)");
             }
+            Some(adapter) => {
+                let name = adapter
+                    .GetDesc1()
+                    .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+                    .unwrap_or_default();
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                tracing::info!(adapter = %name, "host device on the high-performance GPU");
+            }
+            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        }
+        if choice != AdapterChoice::Software {
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1033,17 +1035,75 @@ fn high_performance_adapter() -> Option<IDXGIAdapter1> {
     }
 }
 
+/// The adapter the host device is made on, which [`create`] and
+/// [`device_adapter`] share: the software adapter with
+/// `VICTORY_D3D12_WARP` (diagnostics builds), D3D12's default with
+/// `VICTORY_ADAPTER=default`, else the high-performance one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AdapterChoice {
+    Software,
+    HighPerformance,
+    Default,
+}
+
+fn adapter_choice() -> AdapterChoice {
+    adapter_choice_for(
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP"),
+        std::env::var_os("VICTORY_ADAPTER").as_deref(),
+    )
+}
+
+fn adapter_choice_for(warp: bool, adapter: Option<&std::ffi::OsStr>) -> AdapterChoice {
+    if warp {
+        AdapterChoice::Software
+    } else if adapter.is_some_and(|v| v == std::ffi::OsStr::new("default")) {
+        AdapterChoice::Default
+    } else {
+        AdapterChoice::HighPerformance
+    }
+}
+
+/// The adapter [`adapter_choice`] names, if one is named: `None` is D3D12's
+/// default (with no high-performance adapter, as with
+/// `VICTORY_ADAPTER=default`).
+fn chosen_adapter() -> windows::core::Result<(AdapterChoice, Option<IDXGIAdapter1>)> {
+    let choice = adapter_choice();
+    let adapter = match choice {
+        AdapterChoice::Software => {
+            let adapter: IDXGIAdapter1 = warp_adapter()?.cast()?;
+            Some(adapter)
+        }
+        AdapterChoice::HighPerformance => high_performance_adapter(),
+        AdapterChoice::Default => None,
+    };
+    Ok((choice, adapter))
+}
+
+/// The adapter D3D12 makes a device on when none is named ([`chosen_adapter`]
+/// gives `None`): asked of D3D12, since it is not necessarily
+/// `EnumAdapters1(0)`. The device is only for its LUID and goes at once.
+fn default_adapter() -> Option<IDXGIAdapter1> {
+    // SAFETY: plain D3D12 object creation and DXGI queries.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        let luid = device?.GetAdapterLuid();
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
+            .ok()
+    }
+}
+
 /// The adapter the host device is made on, its name and LUID, for
-/// Streamline's feature probe: the one [`high_performance_adapter`] chooses,
-/// or the first (the default a device made with no adapter named is on).
+/// Streamline's feature probe: the one [`chosen_adapter`] chooses, or, when
+/// that asks for D3D12's default, the adapter D3D12 itself would make a
+/// device on.
 pub(crate) fn device_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    let adapter = match high_performance_adapter() {
+    let (_, chosen) = chosen_adapter().ok()?;
+    let adapter = match chosen {
         Some(adapter) => adapter,
-        // SAFETY: plain DXGI queries.
-        None => unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            factory.EnumAdapters1(0).ok()?
-        },
+        None => default_adapter()?,
     };
     // SAFETY: a live adapter.
     unsafe {
@@ -1199,6 +1259,27 @@ mod tests {
         assert_eq!(
             warp_adapter().is_ok(),
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+        );
+    }
+
+    /// The software switch wins, so the device and the probe agree;
+    /// `VICTORY_ADAPTER=default` asks for D3D12's default alone.
+    #[test]
+    fn the_device_and_the_probe_make_the_same_adapter_choice() {
+        use std::ffi::OsStr;
+        assert_eq!(adapter_choice_for(true, None), AdapterChoice::Software);
+        assert_eq!(
+            adapter_choice_for(true, Some(OsStr::new("default"))),
+            AdapterChoice::Software
+        );
+        assert_eq!(
+            adapter_choice_for(false, Some(OsStr::new("default"))),
+            AdapterChoice::Default
+        );
+        assert_eq!(adapter_choice_for(false, None), AdapterChoice::HighPerformance);
+        assert_eq!(
+            adapter_choice_for(false, Some(OsStr::new("high performance"))),
+            AdapterChoice::HighPerformance
         );
     }
 }
