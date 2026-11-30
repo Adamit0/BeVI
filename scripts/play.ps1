@@ -12,6 +12,15 @@
 #               -More @{VICTORY_RENDER_1080P='0'}; VICTORY_NATIVE_1440P='1' draws the scene at 1440p
 # -RenderHeight 900 or 720: the scene drawn at 1600x900 or 1280x720 instead (output still 1440p):
 #               at 720p the card worked 27 ms a frame instead of 56 (2026-11-28), a softer picture
+# -Dlss         quality, balanced, performance, ultraperformance or dlaa: DLSS in place of the
+#               title's FidelityFX upscaling, the scene at that mode's scale in a 1440p output
+#               (VICTORY_DLSS=1, VICTORY_DLSS_MODE, VICTORY_NATIVE_1440P=1; experimental,
+#               untested on hardware in BeVI, docs/dlss.md). With it, -Render1080p and
+#               -RenderHeight are left out: the DLSS mode sets the scene's size
+# -FrameGen     DLSS Frame Generation (2x) on the present (VICTORY_FRAMEGEN=1): needs -Dlss,
+#               an RTX 40 or later, and hardware-accelerated GPU scheduling
+# -Streamline   the folder with sl.interposer.dll, its plugins and NVIDIA's DLSS DLLs
+#               (VICTORY_STREAMLINE_DIR)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, less than half the speed
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -28,6 +37,9 @@ param(
     [switch]$Nvidia,
     [switch]$Render1080p,
     [ValidateSet(0, 720, 900, 1080)][int]$RenderHeight = 0,
+    [ValidateSet('quality', 'balanced', 'performance', 'ultraperformance', 'dlaa')][string]$Dlss = '',
+    [switch]$FrameGen,
+    [string]$Streamline = '',
     [switch]$RayTracing,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
@@ -54,8 +66,20 @@ if (-not $Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'
     $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
-if ($Render1080p -or $Nvidia) { $settings.VICTORY_RENDER_1080P = '1' }
-if ($RenderHeight) { $settings.VICTORY_RENDER_HEIGHT = "$RenderHeight" }
+if ($FrameGen -and -not $Dlss) {
+    Write-Host "-FrameGen needs -Dlss (quality, balanced, performance, ultraperformance or dlaa)."; return
+}
+if (($Render1080p -or $Nvidia) -and -not $Dlss) { $settings.VICTORY_RENDER_1080P = '1' }
+if ($RenderHeight -and -not $Dlss) { $settings.VICTORY_RENDER_HEIGHT = "$RenderHeight" }
+if ($Dlss) {
+    $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss
+    $settings.VICTORY_NATIVE_1440P = '1'
+    if ($Render1080p -or $Nvidia -or $RenderHeight) {
+        Write-Host "With -Dlss, VICTORY_RENDER_1080P and VICTORY_RENDER_HEIGHT are left out: VICTORY_DLSS_MODE sets the scene's size."
+    }
+}
+if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
+if ($Streamline) { $settings.VICTORY_STREAMLINE_DIR = $Streamline }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($ReadCache) {
     $settings.VICTORY_READ_CACHE = switch ($ReadCache) {
@@ -66,6 +90,7 @@ if ($ReadCache) {
     }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+if ($Dlss) { $settings.Remove('VICTORY_RENDER_1080P'); $settings.Remove('VICTORY_RENDER_HEIGHT') }
 
 $victory = if ($Victory) { $Victory } else { Join-Path $PSScriptRoot "..\target\$Build\victory.exe" }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }

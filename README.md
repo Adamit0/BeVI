@@ -61,6 +61,9 @@ scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache local
 | `-Nvidia` | The settings for GeForce cards: the faster ways (textures sent ahead included), the driver's background shader work off, title buffer copies on the card, and `-Render1080p` |
 | `-Render1080p` | The output at 2560x1440 and the scene drawn at 1920x1080, scaled up by the title's own temporal pass: the card works 40-45 ms a frame instead of 53 |
 | `-RenderHeight 720` or `900` | As `-Render1080p`, the scene drawn at 1280x720 or 1600x900: the card works about half as long as at 1080p, the picture is softer. The frame is then held by the CPU side, not the card |
+| `-Dlss quality` (or `balanced`, `performance`, `ultraperformance`, `dlaa`) | DLSS in place of the title's FidelityFX upscaling, the scene at that mode's scale in a 1440p output. Experimental, untested on hardware in BeVI; leaves `-Render1080p`/`-RenderHeight` out. See [docs/dlss.md](docs/dlss.md) |
+| `-FrameGen` | DLSS Frame Generation (2x) on the present; needs `-Dlss`, an RTX 40 or later, and hardware-accelerated GPU scheduling |
+| `-Streamline <folder>` | The folder with `sl.interposer.dll` and NVIDIA's DLSS DLLs (`VICTORY_STREAMLINE_DIR`) |
 | `-ReadCache local` | Keeps what the title streams from its archives in `victory-read-cache` in your local app data (the system disk): the world comes about 80 s sooner, and later runs stream less from a slow or USB disk. `game` puts it in the game's folder (only useful if that disk is fast), `<folder>` where you want, `off` turns it off. `VICTORY_READ_CACHE_GB` bounds it (32 GB by default) |
 | `-Safe` | Without the newest, faster ways: try it first when something is wrong |
 | `-RayTracing` | The title's ray-traced indirect light: lit interiors, less than half the speed (3.5 fps against 8-9 in one run) |
@@ -147,6 +150,8 @@ commits taken from elsewhere name the commit and its author.
 - **fxceless/victory-fork** and the people whose pull requests it carries.
 - **avatarmanz/VIctory-7900XTX**: the speed work this build started from.
 - **DexNom**: ray tracing fixes, sparse textures, the 1440p output.
+- **readmet3xt-lab** of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA):
+  the DLSS and Streamline work this build follows.
 - **Belobug**: the ambient light idea, pipeline workers, renderer ports.
 - **myokex**, **Spexivus**, **joroyt**, **tightfall**, **Joshua Odom**,
   **Geckomacabre**, **cxy0072019-sketch**, **romainhedouin**, **FQY55kai**.

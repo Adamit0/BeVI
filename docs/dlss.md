@@ -1,5 +1,9 @@
 # DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
+> **Experimental, untested on hardware in BeVI.** The code paths and the log
+> lines below are in place, but no run on an RTX laptop has been recorded in
+> this fork yet; treat them as what the code should print, not as a measurement.
+
 Two switches, both off by default:
 
 - `VICTORY_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
@@ -43,6 +47,12 @@ Windows 10 2004 or later, a GeForce RTX GPU (frame generation: RTX 40 or
 later), hardware-accelerated GPU scheduling on (frame generation needs it).
 
 ## Switches
+
+`scripts\play.ps1 -Dlss quality -Streamline <folder>` sets `VICTORY_DLSS`,
+`VICTORY_DLSS_MODE`, `VICTORY_NATIVE_1440P` and `VICTORY_STREAMLINE_DIR`;
+`-FrameGen` (which needs `-Dlss`) adds `VICTORY_FRAMEGEN`. With `-Dlss`,
+`-Render1080p` and `-RenderHeight` are left out: the DLSS mode sets the scene's
+size.
 
 | Variable | Values | Default | What |
 |---|---|---|---|
@@ -163,5 +173,7 @@ says so once; a smaller DLSS mode leaves the card room.
   rate of 60 and up.
 - `slShutdown` is not called; the process ends with the title.
 
-Credits: the FidelityFX description layouts and the image patch of the
-FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
+Credits: the DLSS and Streamline work this follows is readmet3xt-lab's
+(trustno1-coder/VIctory-NVIDIA); the FidelityFX description layouts and the
+image patch of the FidelityFX path are DexNom's (DexNom/VIctory,
+GPL-3.0-or-later).
