@@ -5879,6 +5879,7 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        crate::descriptor::host::refresh_constant_mirrors();
         #[cfg(feature = "diagnostics")]
         if let Some(front) = self.card_list_front() {
             lists.push(Some(front));

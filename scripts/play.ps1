@@ -43,6 +43,9 @@ $settings = @{
 if ($Nvidia) {
     $settings.VICTORY_D3D12_BACKGROUND = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
     $settings.VICTORY_CARD_BUFFERS_MB = '1280'
+    # Fewer transient view chunks in the title (216 -> 92), so its view heap fits the host's
+    # 1,000,000-view cap: past it, the views a frame uses read null (docs/findings.md).
+    $settings.VICTORY_TITLE_PATCH = '0x43a4864=d8:5c'
 }
 if ($Safe -or $Nvidia) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'

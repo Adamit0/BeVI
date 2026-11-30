@@ -33,6 +33,8 @@ What is known to be wrong:
 - Memory: the world takes 25-26 GB of the PC's memory; with 32 GB little is left
   and the title waits on the disk more (textures late, loading mid-scene).
 - Some faces in cutscenes (the woman with sunglasses) look speckled.
+- Mouths and brows do not move (eyes do): the face rigs' deformation stays at rest
+  ([docs/findings.md](docs/findings.md)).
 - Two of the console's ways to make pipelines from compiled programs (device
   methods 0x1c8 and 0x218) are not done; the title draws without them by
   another way. 0x218 can be tried with `VICTORY_NATIVE_COMPUTE=1`, but the
@@ -128,6 +130,12 @@ The reasons and the measurements are in [docs/findings.md](docs/findings.md).
   sampler is built past a branch that skips when no lane is left). Only the
   ray-tracing structure builder is still dropped, on purpose.
 - **Frame record and replay** with per-pass times ([docs/replay.md](docs/replay.md)).
+- **The title's view heap fits NVIDIA's cap**: `-Nvidia` changes one constant of the
+  title's at load (`VICTORY_TITLE_PATCH`), the blocks of views it hands out each frame,
+  216 to 92, so its 1,245,184 views become 737,280 under the 1,000,000 an NVIDIA heap
+  holds (2026-11-30).
+- **Constant buffer views off 256 bytes** in the title's heap get copies of their own
+  instead of null views (`VICTORY_CONSTANT_MIRRORS_MB`, 2026-11-30).
 
 ## Credits
 

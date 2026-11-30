@@ -3084,7 +3084,10 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                MIRROR_SLOT.set(handle);
+                let kept = make_twinned(&view, self.at(index), self.twin(index));
+                MIRROR_SLOT.set(0);
+                kept
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -3898,6 +3901,197 @@ fn twin_uav(
     Some(desc)
 }
 
+/// Copies of the title's constant buffer views that its heap holds and
+/// that do not begin on 256 bytes in their buffer's host copy: the host
+/// wants 256, the console 16. They were made null, and a shader that picks
+/// one from the heap read zeros. Draws' tables and root views copy theirs
+/// per draw (`draw.rs`); a slot of the heap is made once and read by any
+/// shader, so its copy lives on, and [`refresh_constant_mirrors`] brings
+/// copies up to date from title memory at submissions.
+///
+/// 58,000 distinct ones after four minutes (16 MB), the slots of most of
+/// them remade with other views within frames: all of them at each
+/// submission took the frame rate down. A new copy is brought up to date
+/// at the submissions of its first frames (the title writes a frame's
+/// constants around its view), the others a share at a time; a copy whose
+/// title slot holds another view since is given back then. (Not what kept
+/// the faces' mouths still, 2026-11-30: the face rig's graph operations
+/// read their constants through a table, copied per draw.)
+struct Mirrors {
+    /// By title address, size and title slot: the place in `made`.
+    by: std::collections::HashMap<(u64, u32, u64), usize>,
+    made: Vec<Option<Mirror>>,
+    /// Places in `made` given back.
+    unused: Vec<usize>,
+    /// Blocks given back, by their bytes: CPU and GPU address, chunk.
+    blocks: std::collections::HashMap<u64, Vec<(usize, u64, usize)>>,
+    /// Upload buffers and their CPU addresses; the last one's used bytes.
+    chunks: Vec<(ID3D12Resource, usize)>,
+    used: u64,
+    /// New ones (places in `made`) and the submission they were made at.
+    fresh: Vec<(usize, u64)>,
+    /// Where the round of the others is.
+    next: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Mirror {
+    address: u64,
+    size: u32,
+    /// The title slot whose view it copies (0: not known, kept for good).
+    slot: u64,
+    len: usize,
+    room: u64,
+    cpu: usize,
+    gpu: u64,
+    chunk: usize,
+}
+
+const MIRROR_CHUNK: u64 = 4 << 20;
+
+static MIRRORS: Mutex<Option<Mirrors>> = Mutex::new(None);
+
+/// Submissions so far ([`refresh_constant_mirrors`]).
+static MIRROR_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+std::thread_local! {
+    /// The title slot [`HostHeap::mirror`] makes a host slot from, for
+    /// [`constant_mirror`].
+    static MIRROR_SLOT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// At most this many bytes of copies (`VICTORY_CONSTANT_MIRRORS_MB`, 64 by
+/// default; 0 turns them off).
+fn mirror_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_CONSTANT_MIRRORS_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(64)
+            << 20
+    })
+}
+
+/// The copy of the title's constant buffer view at `address` of `size`
+/// bytes ([`Mirrors`]): its buffer and GPU address, made and filled now if
+/// it was not there.
+fn constant_mirror(address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
+    let host = host()?;
+    let room = u64::from(constant_bytes(size));
+    let len = (size as usize).min(room as usize);
+    let slot = MIRROR_SLOT.get();
+    let mut guard = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.get_or_insert_with(|| Mirrors {
+        by: std::collections::HashMap::new(),
+        made: Vec::new(),
+        unused: Vec::new(),
+        blocks: std::collections::HashMap::new(),
+        chunks: Vec::new(),
+        used: MIRROR_CHUNK,
+        fresh: Vec::new(),
+        next: 0,
+    });
+    if let Some(&i) = m.by.get(&(address, size, slot))
+        && let Some(made) = m.made[i]
+    {
+        return Some((m.chunks[made.chunk].0.clone(), made.gpu));
+    }
+    let (cpu, gpu, chunk) = match m.blocks.get_mut(&room).and_then(Vec::pop) {
+        Some(block) => block,
+        None => {
+            if m.used + room > MIRROR_CHUNK {
+                if room > MIRROR_CHUNK || (m.chunks.len() as u64 + 1) * MIRROR_CHUNK > mirror_limit() {
+                    return None;
+                }
+                let (buffer, data) = host.upload_buffer(MIRROR_CHUNK)?;
+                m.chunks.push((buffer, data as usize));
+                m.used = 0;
+            }
+            let chunk = m.chunks.len() - 1;
+            let (buffer, data) = &m.chunks[chunk];
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + m.used;
+            let cpu = data + m.used as usize;
+            m.used += room;
+            (cpu, gpu, chunk)
+        }
+    };
+    let made = Mirror { address, size, slot, len, room, cpu, gpu, chunk };
+    mirror_copy(&made);
+    let i = match m.unused.pop() {
+        Some(i) => {
+            m.made[i] = Some(made);
+            i
+        }
+        None => {
+            m.made.push(Some(made));
+            m.made.len() - 1
+        }
+    };
+    m.by.insert((address, size, slot), i);
+    m.fresh.push((i, MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed)));
+    Some((m.chunks[chunk].0.clone(), gpu))
+}
+
+/// Copies title memory into `m`'s block.
+fn mirror_copy(m: &Mirror) {
+    // SAFETY: `len` bytes of a chunk's mapped memory, ours.
+    let into = unsafe { std::slice::from_raw_parts_mut(m.cpu as *mut u8, m.len) };
+    // (Memory the title gave back reads as it last was.)
+    let _ = crate::host::read_into(m.address as *const u8, into);
+}
+
+/// Brings copies of [`Mirrors`] up to date from title memory before a
+/// submission's lists run: the ones made in the last few submissions, and
+/// the next of the others (some 256 KiB of them).
+pub(crate) fn refresh_constant_mirrors() {
+    const FRESH: u64 = 16;
+    const SHARE: u64 = 256 << 10;
+    let round = MIRROR_ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    m.fresh.retain(|&(_, at)| round.saturating_sub(at) < FRESH);
+    for &(i, _) in &m.fresh {
+        if let Some(made) = &m.made[i] {
+            mirror_copy(made);
+        }
+    }
+    let mut bytes = 0;
+    let mut gone = 0;
+    let n = m.made.len();
+    for _ in 0..n {
+        if bytes >= SHARE {
+            break;
+        }
+        m.next = if m.next + 1 >= n { 0 } else { m.next + 1 };
+        let i = m.next;
+        let Some(made) = m.made[i] else { continue };
+        // Its title slot holds another view since: given back.
+        if made.slot != 0 && super::view(made.slot) != Some(View::Constant(made.address, made.size)) {
+            m.made[i] = None;
+            m.unused.push(i);
+            m.by.remove(&(made.address, made.size, made.slot));
+            m.blocks.entry(made.room).or_default().push((made.cpu, made.gpu, made.chunk));
+            gone += 1;
+            continue;
+        }
+        mirror_copy(&made);
+        bytes += made.len as u64 + 64;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        static GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let gone = GONE.fetch_add(gone, std::sync::atomic::Ordering::Relaxed) + gone;
+        if round % 2000 == 0 {
+            let live = m.made.iter().flatten().count();
+            tracing::info!(live, gone, fresh = m.fresh.len(), chunks = m.chunks.len(), "constant buffer copies");
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = gone;
+}
+
 /// The bytes of the host's constant buffer view for a title's of `size`:
 /// whole 256s, and at most the 64 KiB a shader can index. The host removes
 /// the device for a larger view, and the title's heap holds such sizes in
@@ -3926,26 +4120,33 @@ fn make_twinned(
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
-            let gpu = shadow.gpu(address);
+            let mut gpu = shadow.gpu(address);
+            let mut kept = shadow.buffer.clone();
+            // Not on 256 bytes there (the console needs 16): a copy of its
+            // own that is ([`constant_mirror`]).
             if gpu % 256 != 0 {
-                once!(
-                    address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host"
-                );
-                return None;
+                let Some((buffer, at)) = constant_mirror(address, size) else {
+                    once!(
+                        address = format_args!("{address:#x}"),
+                        "constant buffer not 256-byte aligned on the host, and no copy of it"
+                    );
+                    return None;
+                };
+                (gpu, kept) = (at, buffer);
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
             };
-            // SAFETY: slots of our heap; the range lies in the host copy.
+            // SAFETY: slots of our heap; the range lies in the host copy
+            // (or in the copy of its own).
             unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
                 if let Some(twin) = twin {
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some(Some(kept))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;

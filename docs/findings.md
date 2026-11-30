@@ -816,6 +816,49 @@ On finer windows the driver's private blocks of 32 MB grew from 44 (1,320 MB) to
 (2,878 MB). Smaller shared buffers are carved out of those blocks rather than given
 mappings of their own, so part of what left the mappings shows up there.
 
+### Faces that do not move: the title's view heap, constants off 256, and what is left (runs av232vis to av272nomirror, 2026-11-30)
+
+In cutscenes and in the world the faces keep one expression: the eyes move (bones), the
+mouths and brows do not. The voices play.
+
+How the title moves a face. Lip sync from the voice (the speech set-up that looks for the
+line's sound, then its lip animation in the same sound file) runs a handful of times a
+session and finds a default sound object, not the speaker's: it is not what animates the
+cutscenes. Those faces are deformed on the card. A small graph network of compute
+programs (`Formula`, `Clamp`, `Zero`, `Gather`, `VecMat`, `TransposeVecMat`, `Concat`
+operations, 4.7 MB of weights, a 24 MB scratch buffer) turns the frame's animation
+controls (27 KB the CPU writes) into a 1 MB output. `BlendshapeTranslationsHSSGraph`
+`OutputExtract` turns that into the vertex offsets (2.7 MB), then sticky lips, normals,
+and the skinning of the head. Skipping the extraction removes the face's skin (only eyes
+and teeth stay), so that pass builds the face. Skipping every graph operation at once
+changes nothing: what the extraction reads does not depend on the network here.
+
+1. **The title's view heap is larger than NVIDIA's cap.** It makes one heap of 327,680
+   persistent slots, 32,768 more and a pool of 216 blocks of 4,096 slots it hands out
+   afresh each frame: 1,245,184 views. NVIDIA hosts cap shader-visible heaps at
+   1,000,000; past the cap the slots read null, and a frame's views lie anywhere in the
+   pool. The block count is a constant in the title's code (one byte at image offset
+   `0x43a4864`, `0xd8` = 216). `VICTORY_TITLE_PATCH=0x43a4864=d8:5c` makes it 92, and
+   the heap fits (`-Nvidia` sets it). The title ran the same; the faces did not change.
+   `VICTORY_TITLE_PATCH` checks the old bytes, so another build is left alone.
+2. **Constant buffer views off 256 bytes, made null.** The heap holds constant buffer
+   views at addresses on 16 or 32 bytes; the host wants 256 and they were made null
+   (one warning, once). They now get copies of their own in upload memory
+   (`descriptor::host::constant_mirror`), filled when made and brought up to date at
+   submissions: a new one at every submission of its first frames, the others 256 KiB a
+   submission, and given back when the title's slot holds another view. All 58,000 at
+   every submission (16 MB) took the frame rate down; this way the run reached the same
+   frame as without them (5,127 against 5,041). `VICTORY_CONSTANT_MIRRORS_MB=0` turns
+   them off. It did not move the faces: the graph operations read their constants
+   through a table, which draws copy per draw (4,673 items for `Gather`, not 0).
+3. **What is left.** On the card, the 24 MB scratch and the 1 MB output never differ
+   from what they held before the lists ran (268 compares of the relay, 0 pieces
+   changed), while other copies do change, so the compare works. Keeping those buffers
+   off the card (in the PC's memory) changes nothing either. So the operations run and
+   write values equal to what is there, most likely zeros from zero inputs. The next
+   place to look is the inputs of the first operations: the 27 KB of controls, which
+   `Formula` both reads and writes, triple-buffered.
+
 ## What is next
 
 0. The guards' lock (`watch.rs`): held 10-20 ms a frame in the world, most of it by the
