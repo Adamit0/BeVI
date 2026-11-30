@@ -65,11 +65,25 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
+    // AMD's PC FidelityFX upscaler (`VICTORY_PC_FSR=1`, its DLLs in
+    // `VICTORY_FSR_DIR`): in DLSS's place when DLSS is not on. It takes the
+    // title's upscalings as DLSS does, so the title's FidelityFX path is
+    // patched in for it even without DLSS.
+    let pc_fsr = execute
+        && !available.dlss
+        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
+        && victory_hle::modules::fidelityfx::init_pc_from_env();
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    let upscaler = (available.dlss || available.framegen || pc_fsr || fsr_path).then_some(asked.mode);
+    if pc_fsr {
+        let version = victory_hle::streamline::host_upscaler().unwrap_or_else(|| "?".to_owned());
+        println!("upscaling      AMD FSR {version} (PC FidelityFX upscaler, in DLSS's place)");
+    } else if std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1") && !available.dlss && execute {
+        println!("upscaling      AMD's PC FidelityFX upscaler did not start (see the log); the title's own upscaling runs");
+    }
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }

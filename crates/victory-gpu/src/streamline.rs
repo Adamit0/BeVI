@@ -490,7 +490,7 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -835,6 +835,72 @@ pub fn upscale(up: &Upscale) -> Taken {
 /// The title's own upscaling ran for this reason.
 pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
+}
+
+/// The selected host device, shared with the title-facing PC upscaler.
+pub fn host_upscale_device() -> Option<usize> {
+    crate::host::host().map(|host| host.device.as_raw() as usize)
+}
+
+/// Records a PC FidelityFX dispatch on the host list in the title's order.
+/// The command list and the seven textures are passed as the raw pointers
+/// the FidelityFX SDK takes.
+pub fn record_host_upscale(
+    up: Upscale,
+    record: impl FnOnce(*mut c_void, [*mut c_void; 7]) -> bool + Send + 'static,
+) -> bool {
+    if up.resources[OUTPUT].0.is_null()
+        || up.resources.iter().any(|&(resource, state)| {
+            !resource.is_null()
+                && (!crate::resource::is_resource(resource) || plan::host_state(state).is_none())
+        })
+    {
+        return false;
+    }
+    crate::list::external(up.list, Box::new(move |host| {
+        // The whole of it, which is `Send`, not its pointers one by one.
+        let up = &up;
+        let mut textures: [*mut c_void; 7] = [std::ptr::null_mut(); 7];
+        for (i, (resource, state)) in up.resources.into_iter().enumerate() {
+            if resource.is_null() {
+                continue;
+            }
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return false;
+            }
+            let Some(wanted) = plan::host_state(state) else { return false };
+            let Some((texture, actual)) = crate::external::host_texture(host, resource, wanted) else {
+                return false;
+            };
+            if actual != wanted {
+                return false;
+            }
+            textures[i] = texture.as_raw();
+        }
+        if record(host.list.as_raw(), textures) {
+            crate::external::output_written(up.resources[OUTPUT].0);
+        }
+        // The SDK may have changed bindings before reporting a dispatch error.
+        true
+    }))
+}
+
+/// Waits for submitted host-upscaler work before destroying its context.
+pub fn finish_host_upscale() {
+    crate::external::finish_submitted();
+}
+
+/// The AMD FSR version the PC FidelityFX upscaler runs, for the start's lines.
+static HOST_UPSCALER: Mutex<Option<String>> = Mutex::new(None);
+
+/// The PC FidelityFX upscaler runs AMD FSR `version` (its provider's name, `3.1.5`).
+pub fn host_upscaler_is(version: &str) {
+    *HOST_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(version.to_owned());
+}
+
+/// The AMD FSR version the PC FidelityFX upscaler runs, if it is in use.
+pub fn host_upscaler() -> Option<String> {
+    HOST_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What an upscaling's textures must be for DLSS, checked on the title's

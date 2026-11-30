@@ -15,7 +15,10 @@
 //!
 //! The description layouts are the FidelityFX SDK's API (MIT) as DexNom's fork
 //! reads them (DexNom/VIctory, `crates/victory-hle/src/modules/fidelityfx.rs`,
-//! GPL-3.0-or-later), from which they are ported.
+//! GPL-3.0-or-later), from which they are ported. The PC path (`pc`) is
+//! adapted from Marvisak/VIctory PR #2751 (GPL-3.0-or-later), as the sibling
+//! GPL-3 fork has it (newest provider choice: pr3857); its AMD DLLs are the
+//! user's, loaded only from `VICTORY_FSR_DIR`.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -130,6 +133,31 @@ macro_rules! once {
     }};
 }
 
+mod pc;
+
+/// Preflights the signed PC upscaler on the render device before using its path.
+pub fn init_pc(dir: &std::path::Path) -> bool {
+    match pc::init(dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "PC FidelityFX is unavailable; retaining the title renderer");
+            false
+        }
+    }
+}
+
+/// [`init_pc`] from the folder in `VICTORY_FSR_DIR`; the title's own path
+/// stays when it is not set.
+pub fn init_pc_from_env() -> bool {
+    match std::env::var_os("VICTORY_FSR_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => init_pc(std::path::Path::new(&dir)),
+        None => {
+            tracing::warn!("PC FidelityFX: VICTORY_FSR_DIR is not set; the title's own upscaling runs");
+            false
+        }
+    }
+}
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
 /// DLSS or frame generation is on, keeping what `inner` binds them to (the
 /// title's own DLL) for them to call; otherwise binds as `inner` does.
@@ -140,7 +168,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
             return found;
         }
         match (&found, symbol) {
@@ -222,6 +250,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     };
     // SAFETY: an upscaler description, by its type.
     let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
+    if pc::active() && !streamline::upscaling() {
+        return pc::create(context, asked, memory);
+    }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
@@ -267,6 +298,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if let Some(code) = pc::destroy(context) {
+        return code;
+    }
     let Some(destroy) = original(1) else { return PARAMETER };
     if !context.is_null() {
         // SAFETY: the title passes its context.
@@ -280,12 +314,18 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 }
 
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, false) {
+        return code;
+    }
     let Some(configure) = original(2) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, true) {
+        return code;
+    }
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
         // SAFETY: the title passes a description.
@@ -302,6 +342,11 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if !streamline::upscaling()
+        && let Some(code) = pc::dispatch(context, desc)
+    {
+        return code;
+    }
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let own = || unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) };
