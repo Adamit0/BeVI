@@ -1342,6 +1342,10 @@ pub(crate) struct HostList {
     /// The copy of the colour without the interface (`crate::streamline`)
     /// recorded in the list, noted likewise; 0 for none.
     hudless: std::sync::atomic::AtomicU64,
+    /// Whether the list recorded a DLSS upscaling, which names the DLSS
+    /// viewport: its resources stay until the list is reset (its submission
+    /// has run) ([`crate::streamline::viewport_list_closed`]).
+    dlss_viewport: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4439,6 +4443,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                dlss_viewport: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6724,6 +6729,7 @@ impl HostList {
         self.changed_something();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.release_dlss_viewport();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let deferred = std::mem::take(&mut *self.deferred());
         let states = std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner()));
@@ -6765,6 +6771,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.release_dlss_viewport();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -7705,6 +7712,20 @@ impl HostList {
         self.deferred().textures.contains(&key)
     }
 
+    /// The list recorded an upscaling that names the DLSS viewport
+    /// (`crate::streamline`); true the first time since its reset.
+    pub(crate) fn mark_dlss_viewport(&self) -> bool {
+        !self.dlss_viewport.swap(true, Ordering::Relaxed)
+    }
+
+    /// The list was reset, or is let go: if it named the DLSS viewport,
+    /// tell [`crate::streamline`] that its commands have run.
+    fn release_dlss_viewport(&self) {
+        if self.dlss_viewport.swap(false, Ordering::Relaxed) {
+            crate::streamline::viewport_list_closed();
+        }
+    }
+
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
         self.upscale.store(id, Ordering::Relaxed);
@@ -7890,6 +7911,14 @@ impl HostList {
             add(C::RefreshBytes, refreshed);
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        // A list let go without a reset names the viewport no more: its
+        // commands were not submitted, or have run.
+        self.release_dlss_viewport();
     }
 }
 

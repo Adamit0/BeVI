@@ -1268,7 +1268,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let recorded = match record(host, &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(RecordFailure::Before(why)) => return fail(&why),
         Err(RecordFailure::Evaluated(why)) => {
@@ -1391,17 +1391,21 @@ impl std::fmt::Display for RecordFailure {
     }
 }
 
-/// The DLSS evaluation of `textures` recorded into the open command list
+/// The DLSS evaluation of `textures` recorded into the open host list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
+fn record(list: &crate::host::HostList, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
     let (Some(optimal_of), Some(set_options)) = (functions.dlss_optimal, functions.dlss_set_options) else {
         return Err("no DLSS functions".into());
     };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    // The list names the viewport until it is reset, after its submission
+    // has run: freeing the viewport waits for that ([`upscaler_destroyed`]).
+    viewport_named(list);
     let mut calls = calls();
     let output = camera.output;
     let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
@@ -1463,7 +1467,6 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
-    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
@@ -1499,7 +1502,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list.list.as_raw()) };
     let Some(over_budget) = evaluated(code) else {
         return Err(RecordFailure::Evaluated(format!(
             "slEvaluateFeature: {} ({code})",
@@ -1516,21 +1519,103 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     })
 }
 
-/// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
-/// for it goes once submitted work has run.
-pub fn upscaler_destroyed(context: usize) {
+/// The host lists that recorded a DLSS upscaling naming the viewport, which
+/// keep its resources until they are reset (their submission has run):
+/// [`upscaler_destroyed`] frees the viewport only when none does.
+#[derive(Default)]
+struct ViewportUse {
+    /// Lists that named the viewport and have not been reset since.
+    open: usize,
+    /// The title destroyed its last upscaler while lists were open: free
+    /// when the last one is reset, unless an upscaler records again first.
+    free_when_idle: bool,
+}
+
+impl ViewportUse {
+    const fn new() -> Self {
+        Self { open: 0, free_when_idle: false }
+    }
+
+    /// A list names the viewport (`first` since its reset). An upscaler
+    /// records again: a free still waiting is dropped, and the next destroy
+    /// asks again.
+    fn named(&mut self, first: bool) {
+        if first {
+            self.open += 1;
+        }
+        self.free_when_idle = false;
+    }
+
+    /// A list that named the viewport was reset, after its submission ran:
+    /// whether a free can wait no longer.
+    fn closed(&mut self) -> bool {
+        self.open = self.open.saturating_sub(1);
+        self.open == 0 && std::mem::take(&mut self.free_when_idle)
+    }
+
+    /// The title destroyed its last upscaler: whether the viewport can be
+    /// freed now.
+    fn destroyed(&mut self) -> bool {
+        if self.open == 0 {
+            self.free_when_idle = false;
+            true
+        } else {
+            self.free_when_idle = true;
+            false
+        }
+    }
+}
+
+static VIEWPORT_USE: Mutex<ViewportUse> = Mutex::new(ViewportUse::new());
+
+fn viewport_use() -> std::sync::MutexGuard<'static, ViewportUse> {
+    VIEWPORT_USE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `list` recorded an upscaling that names the DLSS viewport.
+fn viewport_named(list: &crate::host::HostList) {
+    let first = list.mark_dlss_viewport();
+    viewport_use().named(first);
+}
+
+/// A host list that named the DLSS viewport was reset: its commands have
+/// run, so it names it no longer. If the title destroyed its upscaler while
+/// lists were open, the last one frees the viewport.
+pub(crate) fn viewport_list_closed() {
+    let mut use_ = viewport_use();
+    if use_.closed() {
+        // Still held: a new upscaling cannot take the viewport between the
+        // last list's reset and this free.
+        free_viewport();
+    }
+}
+
+/// Frees what DLSS made for the viewport ([`upscaler_destroyed`]).
+fn free_viewport() {
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    let mut calls = calls();
+    // SAFETY: no list that names the viewport is open or in flight, and no
+    // upscaler uses it (a new upscaling drops a waiting free first).
+    let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+    calls.last = None;
+    tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
+}
+
+/// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
+/// for it goes once submitted work has run, and once every host list that
+/// recorded an upscaling naming the viewport has been reset.
+pub fn upscaler_destroyed(context: usize) {
+    let (Some(_sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();
     // Nothing will tag the depth and motion vectors kept for the old
     // context's upscalings: let their host copies go.
     forget_noted();
-    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
-    let mut calls = calls();
-    // SAFETY: our viewport; nothing that names it is in flight.
-    let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
-    calls.last = None;
-    tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
+    let mut use_ = viewport_use();
+    if use_.destroyed() {
+        free_viewport();
+    }
 }
 
 /// The title's interface composite where the interface is no plane of the
@@ -2155,7 +2240,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(&list, &textures, &camera, 1.0, id);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -2304,6 +2389,49 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::ViewportUse;
+
+    #[test]
+    fn a_destroyed_upscaler_waits_for_the_lists_that_name_it() {
+        let mut use_ = ViewportUse::new();
+        // Nothing open: the viewport goes at once.
+        assert!(use_.destroyed());
+        use_.named(true);
+        use_.named(true);
+        assert!(!use_.destroyed());
+        assert!(!use_.closed());
+        // The last list reset, after its submission ran: the free is due.
+        assert!(use_.closed());
+    }
+
+    #[test]
+    fn a_new_upscaler_before_the_lists_reset_keeps_the_viewport() {
+        let mut use_ = ViewportUse::new();
+        use_.named(true);
+        assert!(!use_.destroyed());
+        // A new upscaler records on a new list: the waiting free is dropped.
+        use_.named(true);
+        assert!(!use_.closed());
+        assert!(!use_.closed());
+        // The next destroy asks again.
+        assert!(use_.destroyed());
+    }
+
+    #[test]
+    fn more_recording_on_a_list_that_names_it_also_cancels_the_wait() {
+        let mut use_ = ViewportUse::new();
+        use_.named(true);
+        assert!(!use_.destroyed());
+        // The same list records again: still one open list, and an upscaler
+        // exists again.
+        use_.named(false);
+        assert!(!use_.closed());
+        assert!(use_.destroyed());
     }
 }
 
