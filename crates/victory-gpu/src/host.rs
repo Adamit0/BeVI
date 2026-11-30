@@ -2367,6 +2367,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// What [`HostList::hold`] keeps until the list is reset, after it has
+    /// run: things whose descriptor slots or memory may not be used again
+    /// before then.
+    held: Vec<Box<dyn Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7600,6 +7604,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Lets `what` go when the list is reset, after its last submission has
+    /// run: a descriptor slot a frame may still read is given back then.
+    pub(crate) fn hold(&self, what: Box<dyn Send>) {
+        self.deferred().held.push(what);
     }
 
     /// Whether this is the first time since the reset that the list asks
