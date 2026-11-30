@@ -83,8 +83,8 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// The switches; an unknown mode or preset name is an error where DLSS
-    /// or an FSR path uses it.
+    /// The switches; an unknown mode name is an error where DLSS or an FSR
+    /// path uses it, an unknown preset name where DLSS does.
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
@@ -120,25 +120,25 @@ impl Asked {
     }
 }
 
-/// `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET`: validated only when DLSS
-/// or an FSR path (the title's or the PC upscaler) uses them, so a bad value
-/// is no error with all off; a blank value names nothing, as if it were
-/// unset.
+/// `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET`: the mode is validated when
+/// DLSS or an FSR path (the title's or the PC upscaler) uses it, the preset
+/// only when DLSS does (an FSR path has none), so a bad value is no error
+/// with all off; a blank value names nothing, as if it were unset.
 fn mode_and_preset(
     mode: Option<String>,
     preset: Option<String>,
     dlss: bool,
     fsr_path: bool,
 ) -> Result<(Mode, u32), String> {
-    let validate = dlss || fsr_path;
+    let validate_mode = dlss || fsr_path;
     let mode = match mode.filter(|v| !v.trim().is_empty()) {
-        Some(name) if validate => Mode::from_name(&name).ok_or_else(|| {
+        Some(name) if validate_mode => Mode::from_name(&name).ok_or_else(|| {
             format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
         })?,
         _ => Mode::Quality,
     };
     let preset = match preset.filter(|v| !v.trim().is_empty()) {
-        Some(name) if validate => plan::preset(&name)
+        Some(name) if dlss => plan::preset(&name)
             .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
         _ => 0,
     };
@@ -2210,11 +2210,15 @@ mod asked_tests {
             mode_and_preset(value("bogus"), value("bogus"), false, false),
             Ok((Mode::Quality, 0))
         );
-        // The FSR path uses the mode like DLSS does.
+        // The FSR path uses the mode like DLSS does, but has no preset.
         assert!(mode_and_preset(value("bogus"), None, false, true).is_err());
         assert_eq!(
             mode_and_preset(value("balanced"), value("k"), false, true),
-            Ok((Mode::Balanced, 11))
+            Ok((Mode::Balanced, 0))
+        );
+        assert_eq!(
+            mode_and_preset(value("balanced"), value("bogus"), false, true),
+            Ok((Mode::Balanced, 0))
         );
         // Empty and blank name nothing.
         assert_eq!(
