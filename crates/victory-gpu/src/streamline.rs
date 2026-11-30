@@ -871,12 +871,16 @@ pub fn upscale(up: &Upscale) -> Taken {
                     }
                     true
                 }
-                // Nothing wrote the output: a plain upscaling does, there.
-                Evaluated::Failed => crate::upscale_fallback::record_on(host, &up),
-                // Streamline may have changed bindings before failing.
-                Evaluated::FailedLate => {
-                    crate::upscale_fallback::record_on(host, &up);
-                    true
+                // Nothing wrote the output: a plain upscaling does, there,
+                // when the textures are still in the states the list tracked.
+                // A failure at `slEvaluateFeature` may have moved them first
+                // and does not say where, so the plain upscaling is left out
+                // then: its barriers could name a state they are not in. A
+                // late failure still returns true, setting the title's state
+                // again, as bindings may have changed too.
+                outcome => {
+                    let written = outcome.states_known() && crate::upscale_fallback::record_on(host, &up);
+                    written || matches!(outcome, Evaluated::FailedLate)
                 }
             }
         }),
@@ -1106,8 +1110,17 @@ enum Evaluated {
     /// It recorded nothing, before Streamline could change anything.
     Failed,
     /// It recorded nothing, but `slEvaluateFeature` failed: Streamline may
-    /// have changed bindings before failing.
+    /// have changed bindings and moved textures before failing, and does not
+    /// say where it left them.
     FailedLate,
+}
+
+impl Evaluated {
+    /// Whether the textures are still in the states the list tracked: not
+    /// after a failure at `slEvaluateFeature`, which may have moved them.
+    fn states_known(&self) -> bool {
+        !matches!(self, Self::FailedLate)
+    }
 }
 
 /// A failed upscaling is warned of the first time and then at powers of two:
@@ -2231,6 +2244,20 @@ mod budget_tests {
         }
         assert_eq!(past_budget(0, 15.0), "");
         assert_eq!(past_budget(15, 15.0), "; 1.00 of them with the card's memory past its budget");
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::Evaluated;
+
+    /// Only a failure at `slEvaluateFeature` leaves the textures' states
+    /// unknown: the plain upscaling is skipped there alone.
+    #[test]
+    fn a_failure_at_evaluate_feature_leaves_the_states_unknown() {
+        assert!(Evaluated::Recorded.states_known());
+        assert!(Evaluated::Failed.states_known());
+        assert!(!Evaluated::FailedLate.states_known());
     }
 }
 
