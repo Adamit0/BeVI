@@ -1059,6 +1059,30 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lets go of the depth and motion vectors kept for frame generation: a
+/// context destroyed, a resize, or frame generation switched off leaves no
+/// present that will tag them, and their host copies need not stay alive.
+/// (The id last tagged stays: a later upscaling's id is larger than it.)
+fn forget_noted() {
+    pending().clear();
+    *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The latest upscaling submitted, taken for a present that last tagged
+/// `presented`: it belongs to this present only if it was submitted after
+/// that one. Taken either way, so a present whose tagging was skipped cannot
+/// leave it for a later frame (whose depth and motion vectors it is not).
+fn take_submitted(presented: u64) -> Option<Noted> {
+    let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    take_latest(&mut latest, presented, |n| n.id)
+}
+
+/// [`take_submitted`]'s choice on the id alone (a test needs no GPU).
+fn take_latest<T>(latest: &mut Option<T>, presented: u64, id: impl FnOnce(&T) -> u64) -> Option<T> {
+    let taken = latest.take()?;
+    (id(&taken) > presented).then_some(taken)
+}
+
 /// A host list that recorded upscaling `id` is submitted (in submission
 /// order, before the present that follows it).
 pub(crate) fn submitted(id: u64) {
@@ -1381,6 +1405,9 @@ pub fn upscaler_destroyed(context: usize) {
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();
+    // Nothing will tag the depth and motion vectors kept for the old
+    // context's upscalings: let their host copies go.
+    forget_noted();
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
     // SAFETY: our viewport; nothing that names it is in flight.
@@ -1623,6 +1650,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
+    // A present that does not tag this frame's upscaling must not leave it
+    // for a later one (a skipped present would put another frame's depth and
+    // motion vectors there): take it here, whatever becomes of this present.
+    let fresh = take_submitted(PRESENTED_ID.load(Relaxed))
+        .map(|n| (n.id, n.depth, n.motion, n.camera));
     // The tagged textures' states are those the submissions before this
     // present left: only the line of submissions orders the two.
     if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
@@ -1666,13 +1698,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -1751,6 +1776,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         calls.reflex_on = on;
     }
     if on != calls.framegen_on {
+        if !on {
+            // Frame generation goes off at this present: nothing will tag the
+            // depth and motion vectors noted for it, so let the copies go.
+            forget_noted();
+        }
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = 2;
@@ -1853,6 +1883,9 @@ pub(crate) fn resizing() {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return;
     }
+    // The old buffers' frame is not the next one, and the swap chain's
+    // buffers go: let the depth and motion vectors kept for its tags go too.
+    forget_noted();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut calls = calls();
     if calls.framegen_on {
@@ -1900,7 +1933,7 @@ fn shut_down() -> Option<String> {
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
-    *lock(&SUBMITTED) = None;
+    forget_noted();
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
@@ -2234,5 +2267,30 @@ mod asked_tests {
             mode_and_preset(value(""), value(" "), true, false),
             Ok((Mode::Quality, 0))
         );
+    }
+}
+
+#[cfg(test)]
+mod noted_tests {
+    use super::take_latest;
+
+    /// A present takes what was submitted, and uses it only if it came after
+    /// the last present: an upscaling left by a present whose tagging was
+    /// skipped is let go, not moved onto a later frame.
+    #[test]
+    fn the_latest_upscaling_is_taken_by_the_next_present() {
+        let mut latest = Some(7u64);
+        assert_eq!(take_latest(&mut latest, 6, |id| *id), Some(7));
+        assert_eq!(latest, None);
+
+        // Submitted after the last present that tagged it (or with a skipped
+        // present in between): not this frame's, and not left for the next.
+        let mut latest = Some(7u64);
+        assert_eq!(take_latest(&mut latest, 7, |id| *id), None);
+        assert_eq!(latest, None);
+
+        // Nothing submitted since the last present.
+        let mut latest: Option<u64> = None;
+        assert_eq!(take_latest(&mut latest, 7, |id| *id), None);
     }
 }
