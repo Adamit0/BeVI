@@ -51,22 +51,27 @@ later), hardware-accelerated GPU scheduling on (frame generation needs it).
 
 `scripts\play.ps1 -Dlss quality -Streamline <folder>` sets `VICTORY_DLSS`,
 `VICTORY_DLSS_MODE`, `VICTORY_NATIVE_1440P` and `VICTORY_STREAMLINE_DIR`;
-`-FrameGen` (which needs `-Dlss`) adds `VICTORY_FRAMEGEN`. With `-Dlss`,
-`-Render1080p` and `-RenderHeight` are left out: the DLSS mode sets the scene's
-size.
+`-FrameGen` (which needs `-Dlss`) adds `VICTORY_FRAMEGEN`. With `-Dlss`, the
+DLSS mode sets the scene's size; `-Render1080p` and `-RenderHeight` stay set as
+the fallback if DLSS does not start.
 
 | Variable | Values | Default | What |
 |---|---|---|---|
 | `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
 | `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_DLSS=1` and `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
+| `VICTORY_FRAMEGEN_HUDLESS` | `0` | on | `0`: with frame generation, the colour without the interface is not copied or tagged (where the title draws the interface into the frame, Series X) |
 | `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `VICTORY_DLSS_PRESET` | `default`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model, for every mode |
+| `VICTORY_DLSS_RANGE` | `0` | on | `0`: as before; on, a scene larger than a mode's optimal size is offered at the mode's maximum when DLSS's range holds it (a driver override) |
 | `VICTORY_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `VICTORY_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
+| `VICTORY_STREAMLINE_PRESENT` | `1` | off | with DLSS and no frame generation, our swap chain is Streamline's proxy, so Streamline sees every present (its per-frame bookkeeping) |
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
 | `VICTORY_DLSS_MV` | `x,y` | `1,1` | multipliers for the motion-vector scale |
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
 | `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS. Without DLSS on Series X it is left out unless the scene is 1280x720 for a 1920x1080 output (the only sizes the shipping FSR4 tables accept) |
+| `VICTORY_PC_FSR` | `1` | off | AMD's PC FidelityFX upscaler in DLSS's place when DLSS is not on; needs `VICTORY_FSR_DIR` |
+| `VICTORY_FSR_DIR` | a folder | none | where `amd_fidelityfx_upscaler_dx12.dll` (AMD's PC FidelityFX) is; without it the title's own upscaling runs |
 
 ## How it works
 
@@ -77,7 +82,11 @@ itself. With a switch on, the executable's imports of the loader are bound to
 ours (`victory_hle::modules::fidelityfx::Interpose`), which call the title's own
 DLL for everything; only an upscale `ffxDispatch` (type `0x10001`) is taken. The
 title's upscaler context stays the title's own, so its upscaling runs again on
-any frame DLSS does not take.
+any frame DLSS does not take — except where the context was made smaller than
+asked for the shipping FSR4 (DLSS on): the title's own cannot run at the size
+asked, and a plain bilinear upscaling (`victory_gpu::upscale_fallback`) runs
+instead. Where even that cannot run, none does and the output keeps its last
+frame.
 
 **Series X does not use FidelityFX by itself.** Run logs: the upscaler DLL is
 loaded on every Series S run and on no Series X run (stock or 1440p). The
@@ -134,10 +143,12 @@ while it is ready but off: its pacing put the submitting thread to sleep in
 the present, with the card idle behind it (first boat mission, RTX 4080, 4K
 with DLSS Performance, frame generation ready but off: 25.0 frames a second
 with Reflex on, 26.8 with it off, three runs each); `slReflexSleep` is not
-called. On Series S, whose interface is a second plane, the scene plane is the
-colour without the interface and the interface plane its colour and alpha
-(premultiplied, as our composer blends them). On Series X the interface is
-drawn into the scene's output: no interface-free colour is tagged yet.
+called. The present passes no second plane (`host.rs` passes `overlay: None`).
+Where the title draws its interface into the frame (the Series X profile), the
+colour without the interface is copied in front of the title's interface
+composite (`streamline.rs`) and tagged on the present, unless
+`VICTORY_FRAMEGEN_HUDLESS=0`. A generated frame that warps the HUD with the
+scene is therefore a failure to report, not expected.
 
 ## Log lines
 
@@ -165,8 +176,9 @@ says so once; a smaller DLSS mode leaves the card room.
 - Motion vectors: blocks of wrong motion inside character silhouettes (likely
   the heat-haze pass `731a39171b568298`) show as smearing with DLSS and as
   warped shapes in generated frames.
-- No interface-free colour on Series X: generated frames warp the interface
-  with the scene.
+- Interface in generated frames: the colour without the interface is copied and
+  tagged on Series X, so warping there is a bug to report. The copy is skipped
+  with `VICTORY_FRAMEGEN_HUDLESS=0`.
 - Camera matrices are made, not the title's (see above).
 - Video memory: the title's FidelityFX context stays allocated beside DLSS's;
   frame generation needs about 0.5 GB more at 1440p.

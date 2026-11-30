@@ -15,10 +15,11 @@
 # -Dlss         quality, balanced, performance, ultraperformance or dlaa: DLSS in place of the
 #               title's FidelityFX upscaling, the scene at that mode's scale in a 1440p output
 #               (VICTORY_DLSS=1, VICTORY_DLSS_MODE, VICTORY_NATIVE_1440P=1; experimental,
-#               untested on hardware in BeVI, docs/dlss.md). With it, -Render1080p and
-#               -RenderHeight are left out: the DLSS mode sets the scene's size
+#               untested on hardware in BeVI, docs/dlss.md). With it, the DLSS mode sets the
+#               scene's size; -Render1080p and -RenderHeight stay set for if DLSS does not start
 # -FrameGen     DLSS Frame Generation (2x) on the present (VICTORY_FRAMEGEN=1): needs -Dlss,
-#               an RTX 40 or later, and hardware-accelerated GPU scheduling
+#               an RTX 40 or later, and hardware-accelerated GPU scheduling, and the line of
+#               submissions (VICTORY_THIN or VICTORY_ASYNC_SUBMIT, which -Safe does not set)
 # -Streamline   the folder with sl.interposer.dll, its plugins and NVIDIA's DLSS DLLs
 #               (VICTORY_STREAMLINE_DIR)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, less than half the speed
@@ -69,17 +70,20 @@ if (-not $Safe) {
 if ($FrameGen -and -not $Dlss) {
     Write-Host "-FrameGen needs -Dlss (quality, balanced, performance, ultraperformance or dlaa)."; return
 }
-if (($Render1080p -or $Nvidia) -and -not $Dlss) { $settings.VICTORY_RENDER_1080P = '1' }
-if ($RenderHeight -and -not $Dlss) { $settings.VICTORY_RENDER_HEIGHT = "$RenderHeight" }
+# Kept with -Dlss too: the fallback if DLSS does not start (run.rs ignores them and says so while an upscaler is active).
+if ($Render1080p -or $Nvidia) { $settings.VICTORY_RENDER_1080P = '1' }
+if ($RenderHeight) { $settings.VICTORY_RENDER_HEIGHT = "$RenderHeight" }
 if ($Dlss) {
     $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss
     $settings.VICTORY_NATIVE_1440P = '1'
-    if ($Render1080p -or $Nvidia -or $RenderHeight) {
-        Write-Host "With -Dlss, VICTORY_RENDER_1080P and VICTORY_RENDER_HEIGHT are left out: VICTORY_DLSS_MODE sets the scene's size."
-    }
 }
 if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
-if ($Streamline) { $settings.VICTORY_STREAMLINE_DIR = $Streamline }
+if ($Streamline) {
+    if (-not (Test-Path $Streamline -PathType Container)) {
+        Write-Host "No folder $Streamline (the folder with sl.interposer.dll)."; return
+    }
+    $settings.VICTORY_STREAMLINE_DIR = (Resolve-Path $Streamline).Path
+}
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($ReadCache) {
     $settings.VICTORY_READ_CACHE = switch ($ReadCache) {
@@ -90,13 +94,16 @@ if ($ReadCache) {
     }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
-if ($Dlss) { $settings.Remove('VICTORY_RENDER_1080P'); $settings.Remove('VICTORY_RENDER_HEIGHT') }
+if ($FrameGen -and -not ($settings.VICTORY_THIN -eq '1' -or $settings.VICTORY_ASYNC_SUBMIT -eq '1')) {
+    Write-Host "-FrameGen needs the line of submissions: -Safe sets neither VICTORY_THIN nor VICTORY_ASYNC_SUBMIT; set one with -More."
+    return
+}
 
 $victory = if ($Victory) { $Victory } else { Join-Path $PSScriptRoot "..\target\$Build\victory.exe" }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FSR_DIR'
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
