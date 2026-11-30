@@ -50,6 +50,8 @@ use crate::object::Object;
 /// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
 pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
+/// Who must have signed the interposer (and the NGX DLLs it loads).
+const NVIDIA: &str = "NVIDIA";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
 const ENGINE_VERSION: &CStr = c"VIctory 0.1";
@@ -371,7 +373,9 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
     }
-    verify_signature(&path)?;
+    // The interposer must be NVIDIA's; the open handle keeps that file the
+    // one loaded below.
+    let _checked = verify_signature(&path, NVIDIA)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
     // The folder Streamline is given, absolute as the interposer's path is
@@ -524,15 +528,102 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
-/// without going online.
-pub fn verify_signature(path: &Path) -> Result<(), String> {
+/// A DLL file held open, read-only and without write or delete sharing, from
+/// its signature check until after it has loaded.
+pub struct Checked(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for Checked {
+    fn drop(&mut self) {
+        // SAFETY: this owns the handle CreateFileW returned.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Whether the certificate name `name` is the expected `publisher`: a part of
+/// the subject, compared without case ("NVIDIA", "Advanced Micro Devices").
+fn signed_by(name: &str, publisher: &str) -> bool {
+    name.to_ascii_lowercase().contains(publisher.to_ascii_lowercase().as_str())
+}
+
+// `windows-sys` does not bind these two; wintrust.h declares them so, and
+// `WinVerifyTrust` already links wintrust.
+#[link(name = "wintrust")]
+unsafe extern "system" {
+    #[link_name = "WTHelperProvDataFromStateData"]
+    fn prov_data_from_state(state: windows_sys::Win32::Foundation::HANDLE) -> *mut c_void;
+    #[link_name = "WTHelperGetProvSignerFromChain"]
+    fn prov_signer_from_chain(
+        data: *mut c_void,
+        signer: u32,
+        counter_signer: i32,
+        counter_signer_index: u32,
+    ) -> *mut c_void;
+}
+
+/// The signing certificate's simple display name (its common name), from the
+/// state data a successful `WinVerifyTrust` left.
+///
+/// SAFETY: `state` is the `hWVTStateData` of a successful verify, not yet
+/// closed.
+unsafe fn signer_name(state: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
+    use windows_sys::Win32::Security::WinTrust::WTHelperGetProvCertFromChain;
+    // SAFETY: the caller's verified state.
+    let provider = unsafe { prov_data_from_state(state) };
+    if provider.is_null() {
+        return None;
+    }
+    // SAFETY: the first signer of that state.
+    let signer = unsafe { prov_signer_from_chain(provider, 0, 0, 0) };
+    if signer.is_null() {
+        return None;
+    }
+    // SAFETY: its first certificate.
+    let cert = unsafe { WTHelperGetProvCertFromChain(signer.cast(), 0) };
+    let cert = unsafe { cert.as_ref() }?;
+    let cert = cert.pCert;
+    if cert.is_null() {
+        return None;
+    }
+    // SAFETY: a certificate and an out size query.
+    let len = unsafe { CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), std::ptr::null_mut(), 0) };
+    if len <= 1 {
+        return None;
+    }
+    let mut name = vec![0u16; len as usize];
+    // SAFETY: room for `len` units, as asked.
+    let written = unsafe { CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), name.as_mut_ptr(), len) };
+    if written <= 1 || written > len {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..written as usize - 1]))
+}
+
+/// The Authenticode signature of `path`, made by `publisher` (NVIDIA for
+/// Streamline, Advanced Micro Devices for the PC FSR DLL), checked without
+/// going online. The returned handle holds the file, with no write or delete
+/// sharing, so that what was checked is what is loaded next.
+pub fn verify_signature(path: &Path, publisher: &str) -> Result<Checked, String> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::WinTrust::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+    };
     let file = wide(path);
+    // Read-only, and letting nothing write or delete it: it cannot be replaced
+    // or changed between this check and its load.
+    // SAFETY: a NUL-terminated path; the handle is ours.
+    let handle = unsafe {
+        CreateFileW(file.as_ptr(), GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!("{} cannot be opened ({})", path.display(), std::io::Error::last_os_error()));
+    }
+    let held = Checked(handle);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: file.as_ptr(),
-        hFile: std::ptr::null_mut(),
+        hFile: handle,
         pgKnownSubject: std::ptr::null_mut(),
     };
     let mut data = WINTRUST_DATA {
@@ -548,14 +639,27 @@ pub fn verify_signature(path: &Path) -> Result<(), String> {
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: filled structures that live through both calls.
     let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    // The signer's name is in the state the check made: read it before that
+    // state is closed.
+    let signer = if code == 0 {
+        // SAFETY: a successful check's state data, still open.
+        unsafe { signer_name(data.hWVTStateData) }
+    } else {
+        None
+    };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+    if code != 0 {
+        return Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32));
     }
+    let Some(signer) = signer else {
+        return Err(format!("{}: the signer's name cannot be read", path.display()));
+    };
+    if !signed_by(&signer, publisher) {
+        return Err(format!("{} is signed by {signer}, not by {publisher}", path.display()));
+    }
+    Ok(held)
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
@@ -2258,6 +2362,22 @@ mod failure_tests {
         assert!(Evaluated::Recorded.states_known());
         assert!(Evaluated::Failed.states_known());
         assert!(!Evaluated::FailedLate.states_known());
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::signed_by;
+
+    /// Only NVIDIA may sign Streamline and only AMD may sign the PC FSR DLL.
+    #[test]
+    fn only_the_expected_publisher_is_accepted() {
+        assert!(signed_by("NVIDIA Corporation", "NVIDIA"));
+        assert!(signed_by("NVIDIA Corporation", "nvidia"));
+        assert!(signed_by("Advanced Micro Devices, Inc.", "Advanced Micro Devices"));
+        assert!(!signed_by("Advanced Micro Devices, Inc.", "NVIDIA"));
+        assert!(!signed_by("NVIDIA Corporation", "Advanced Micro Devices"));
+        assert!(!signed_by("Microsoft Windows", "NVIDIA"));
     }
 }
 

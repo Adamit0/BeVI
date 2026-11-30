@@ -15,6 +15,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 const UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+/// The PC FSR DLL's signer.
+const AMD: &str = "Advanced Micro Devices";
 const GET_VERSIONS: u64 = 4;
 /// `ffxOverrideVersion`: a header and the provider's id, in a creation chain.
 const OVERRIDE_VERSION: u64 = 5;
@@ -116,7 +118,9 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {UPSCALER_DLL} in {} (VICTORY_FSR_DIR)", dir.display()));
     }
-    streamline::verify_signature(&path)?;
+    // The PC FSR DLL must be AMD's; the open handle keeps that file the one
+    // loaded below.
+    let _checked = streamline::verify_signature(&path, AMD)?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: a signed DLL, named by absolute path and resolved from its directory and System32.
     let module = unsafe {
