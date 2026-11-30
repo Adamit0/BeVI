@@ -327,3 +327,50 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod format_tests {
+    use super::{read_format, store_format};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// Storing maps a texture's own format and its typeless family to the
+    /// typed one a compute shader can write; sRGB and others take no UAV.
+    #[test]
+    fn storing_maps_the_typeless_families() {
+        for (from, to) in [
+            (DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM),
+            (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ] {
+            assert_eq!(store_format(from), Some(to), "{:#x}", from.0);
+        }
+        for format in [
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            DXGI_FORMAT_R32_FLOAT,
+        ] {
+            assert_eq!(store_format(format), None, "{:#x}", format.0);
+        }
+    }
+
+    /// Reading is storing, plus the sRGB and BGRA formats; a BGRA typeless
+    /// source is read as BGRA unorm.
+    #[test]
+    fn reading_adds_the_srgb_and_bgra_formats() {
+        assert_eq!(read_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(read_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), Some(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
+        assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(read_format(DXGI_FORMAT_R16G16B16A16_UNORM), None);
+        assert_eq!(read_format(DXGI_FORMAT_R32_FLOAT), None);
+        assert_eq!(read_format(DXGI_FORMAT_UNKNOWN), None);
+    }
+}

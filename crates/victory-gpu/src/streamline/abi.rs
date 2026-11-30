@@ -665,6 +665,18 @@ mod tests {
         assert_eq!(size_of::<ResourceTag>(), 64);
     }
 
+    /// Sizes the SDK does not size-assert, as the headers' C++ lays them
+    /// out (each rounds up to the pointer alignment).
+    #[test]
+    fn more_struct_sizes_match_the_headers() {
+        assert_eq!(size_of::<StructType>(), 16);
+        assert_eq!(size_of::<Preferences>(), 144);
+        assert_eq!(size_of::<FeatureVersion>(), 56);
+        assert_eq!(size_of::<AdapterInfo>(), 56);
+        assert_eq!(size_of::<DlssOptimalSettings>(), 64);
+        assert_eq!(size_of::<DlssgState>(), 88);
+    }
+
     #[test]
     fn the_sdk_version_is_2_14_16() {
         assert_eq!(SDK_VERSION >> 48, 2);
