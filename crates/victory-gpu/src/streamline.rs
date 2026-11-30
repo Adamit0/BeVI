@@ -820,6 +820,7 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
+/// With [`calls`] held: `slGetNewFrameToken` is not thread safe.
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
     let mut token = std::ptr::null_mut();
     // SAFETY: an out pointer and an index.
@@ -1646,6 +1647,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         return None;
     };
     let frame = frame as u32;
+    // The token and the markers are Streamline calls that are not thread
+    // safe: under CALLS with the calls below. The lock is let go before the
+    // present itself, which is after this returns.
+    let mut calls = calls();
     let Some(token) = frame_token(sl, frame) else {
         once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
         return None;
@@ -1654,7 +1659,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: a marker for a token of ours.
         unsafe { marker(m, token) };
     };
-    let mut calls = calls();
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
     }
@@ -1778,8 +1782,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     } else {
         FG_OFF.fetch_add(1, Relaxed);
     }
-    drop(calls);
+    // The present start marker is the last call before the present: made
+    // under CALLS, which is let go before the Present.
     mark(abi::PRESENT_START);
+    drop(calls);
     Some(Presenting { token, frame })
 }
 
@@ -1795,9 +1801,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+    // The marker and the next frame's token are Streamline calls that are not
+    // thread safe: under CALLS with the state below (the present itself is
+    // already done).
+    let mut calls = calls();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
