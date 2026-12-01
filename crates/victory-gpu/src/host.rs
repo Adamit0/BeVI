@@ -7977,6 +7977,11 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: the pieces [`cut_spans`] made beside the
+/// spans it was given (`VICTORY_REFRESH_SPLIT`).
+#[cfg(feature = "diagnostics")]
+static CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line, of the refreshes ahead of a submission's
 /// steps ([`Batch::refresh_front`]), nanoseconds: finding the spans, telling
 /// those known to copy nothing (when few), asking the write watch ahead,
@@ -8115,14 +8120,16 @@ fn split_line(frames: f64) {
         o[7] / 1e6,
     );
     let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let cut = CUT.swap(0, Ordering::Relaxed) as f64 / frames;
     let top = std::mem::take(&mut *LONGEST_TOP.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!(
         "the refreshes ahead of the steps per frame: {:.1} ms finding the spans, {:.1} telling those known to copy nothing, {:.1} \
          asking the write watch ahead, {:.1} spread over threads, {:.1} letting the asking go; on all threads {:.1} ms for {:.0} \
-         textures, {:.1} for {:.0} copies refreshed, {:.1} telling those known to copy nothing; {:.1} flushes of many; of the \
-         finding {:.1} ms going over {:.0} steps (or the lists' copies, VICTORY_FRONT_LISTS); the longest piece of each \
-         spreading summed {:.1} ms, begun {:.1} ms after the spreading, {:.1} of them textures, {:.1} ms asking the write watch, \
-         {:.1} copying {:.2} MB; the longest of all {:.2} ms, {:#x}+{:#x}, texture {}, {:.2} asking, {:.2} copying {:.2} MB",
+         textures, {:.1} for {:.0} copies refreshed, {:.1} telling those known to copy nothing; {:.1} flushes of many; {:.0} more \
+         pieces cut for the threads (VICTORY_REFRESH_SPLIT is {}); of the finding {:.1} ms going over {:.0} steps (or the lists' \
+         copies, VICTORY_FRONT_LISTS); the longest piece of each spreading summed {:.1} ms, begun {:.1} ms after the spreading, \
+         {:.1} of them textures, {:.1} ms asking the write watch, {:.1} copying {:.2} MB; the longest of all {:.2} ms, {:#x}+{:#x}, \
+         texture {}, {:.2} asking, {:.2} copying {:.2} MB",
         r[0] / 1e6,
         r[1] / 1e6,
         r[2] / 1e6,
@@ -8134,6 +8141,8 @@ fn split_line(frames: f64) {
         r[9],
         r[7] / 1e6,
         r[11],
+        cut,
+        if refresh_split() { "on" } else { "off" },
         r[12] / 1e6,
         r[10],
         r[13] / 1e6,
@@ -8416,6 +8425,87 @@ impl FrontList {
 /// the steps, at each submission).
 fn front_lists() -> bool {
     crate::toggled!("VICTORY_FRONT_LISTS")
+}
+
+/// Whether a long span of [`Batch::refresh_front`] is cut into pieces the
+/// threads can share (`VICTORY_REFRESH_SPLIT=1`; off by default).
+///
+/// The spreading waits for its longest piece: the log's "longest of all",
+/// 17 ms of a frame's 24 ms of refreshes (RTX 5070 Ti laptop, the world,
+/// 2026-11-30). A span is one copy's bounding range; the copy's bytes are
+/// taken in pieces of 256 KiB either way (`Shadow::take_all`), but the span
+/// itself is one piece of work, so a thread takes it whole. Cut, each piece
+/// is taken by whichever thread is free.
+///
+/// Only copies the journal can answer for are cut (`Shadow::asked_ahead`):
+/// the submission's one asking already covers every span, so the pieces call
+/// no more of the kernel. View memory is left whole: the guards' lock takes
+/// a run of blocks at once, and more pieces would take it more often.
+fn refresh_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_SPLIT"))
+}
+
+/// The longest piece a span is cut into ([`refresh_split`]): whole pages, so
+/// that two pieces do not ask about one page twice.
+const SPLIT_PIECE: usize = 256 << 10;
+
+/// `[from, to)` cut on page lines into ranges of about [`SPLIT_PIECE`]
+/// bytes: no byte left out, none in two pieces.
+fn cut_range(from: usize, to: usize, most: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity((to - from).div_ceil(most));
+    let mut at = from;
+    while at < to {
+        // (The first cut may begin off a page line; from then on the pieces
+        // meet on one.)
+        let next = (at + most).div_ceil(crate::watch::PAGE) * crate::watch::PAGE;
+        let next = next.min(to);
+        out.push((at, next));
+        at = next;
+    }
+    out
+}
+
+/// [`refresh_split`]: the spans the journal answers for, cut ([`cut_range`]).
+fn cut_spans(spans: Vec<FrontSpan>, most: usize) -> Vec<FrontSpan> {
+    let mut pieces = Vec::with_capacity(spans.len());
+    for (shadow, from, to) in spans {
+        if to - from > most && shadow.asked_ahead() {
+            pieces.extend(cut_range(from, to, most).into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        } else {
+            pieces.push((shadow, from, to));
+        }
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod refresh_split_tests {
+    use super::{SPLIT_PIECE, cut_range};
+
+    /// The pieces cover the span, meet, and none is much longer than asked.
+    #[test]
+    fn a_span_is_cut_into_meeting_pieces() {
+        for (from, to) in [(0, 10 * SPLIT_PIECE), (1, 10 * SPLIT_PIECE + 7), (SPLIT_PIECE / 2, 3 * SPLIT_PIECE + 123)] {
+            let pieces = cut_range(from, to, SPLIT_PIECE);
+            assert_eq!(pieces.first().unwrap().0, from);
+            assert_eq!(pieces.last().unwrap().1, to);
+            assert!(pieces.len() > 1, "{from:#x}..{to:#x}");
+            for &(a, b) in &pieces {
+                assert!(a < b);
+                // Only the first cut begins off a page line.
+                assert!(b - a <= SPLIT_PIECE + crate::watch::PAGE, "{a:#x}..{b:#x}");
+            }
+            for pair in pieces.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_span_that_fits_is_left_whole() {
+        assert_eq!(cut_range(0, SPLIT_PIECE, SPLIT_PIECE), [(0, SPLIT_PIECE)]);
+    }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -8761,6 +8851,13 @@ impl Batch {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        }
+        if refresh_split() {
+            #[cfg(feature = "diagnostics")]
+            let was = spans.len();
+            spans = cut_spans(spans, SPLIT_PIECE);
+            #[cfg(feature = "diagnostics")]
+            CUT.fetch_add((spans.len() - was) as u64, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         front.front(1);
