@@ -9783,6 +9783,15 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            {
+                let released = crate::descriptor::host::RELEASED_HOLDS.load(Ordering::Relaxed);
+                if released > 0 {
+                    tracing::info!(
+                        "dynamic descriptor slots given back whose hold was let go, since the start: {released} \
+                         (VICTORY_RELEASE_TABLE_HOLDS=1)"
+                    );
+                }
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest] =
