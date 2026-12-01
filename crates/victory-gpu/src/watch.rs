@@ -354,7 +354,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// write-watched allocation are asked about together, as far apart as one
 /// answer holds ([`AHEAD_MAX`]), instead of one asking per range (region: one
 /// reservation of the kernel's write watch; an asking that crosses one is
-/// split at its widest gap first). What the answers find written is noted as
+/// refused and halved). What the answers find written is noted as
 /// before, so nothing written is missed.
 fn regions() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -429,7 +429,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             REGION[1].fetch_add(groups.len() as u64, Relaxed);
         }
         for group in groups {
-            ask_run(&pieces[group], &mut asked, &mut written, true);
+            ask_run(&pieces[group], &mut asked, &mut written);
         }
     } else {
         // As before: what is closer than [`AHEAD_GAP`] is one asking.
@@ -445,7 +445,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
                 last = last.max(pieces[k].1);
                 k += 1;
             }
-            ask_run(&pieces[i..k], &mut asked, &mut written, false);
+            ask_run(&pieces[i..k], &mut asked, &mut written);
             i = k;
         }
     }
@@ -730,27 +730,11 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
 }
 
-/// Where to split `pieces` after a failed asking: at the widest gap between
-/// neighbours when merging by region (the boundary between two reservations
-/// is usually one), else in the middle.
-fn split_at(pieces: &[(usize, usize)], region: bool) -> usize {
-    if region {
-        let widest = (1..pieces.len())
-            .map(|k| (k, pieces[k].0.saturating_sub(pieces[k - 1].1)))
-            .filter(|&(_, gap)| gap > 0)
-            .max_by_key(|&(_, gap)| gap);
-        if let Some((k, _)) = widest {
-            return k;
-        }
-    }
-    pieces.len() / 2
-}
-
-/// One kernel asking for `pieces` (page ranges in order); split if it fails,
-/// as a run across two reservations or into memory that is not write-watched
-/// does. A piece alone is left to [`writes`]. Adds what was asked to `asked`
+/// One kernel asking for `pieces` (page ranges in order); by halves if it
+/// fails, as a run across two reservations or into memory that is not
+/// write-watched does. A piece alone is left to [`writes`]. Adds what was asked to `asked`
 /// and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>, region: bool) {
+fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
     if pieces.len() < 2 {
         return;
     }
@@ -761,9 +745,9 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         asked.push((first, last));
         return;
     }
-    let (a, b) = pieces.split_at(split_at(pieces, region));
-    ask_run(a, asked, written, region);
-    ask_run(b, asked, written, region);
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run(a, asked, written);
+    ask_run(b, asked, written);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -2940,8 +2924,7 @@ mod parts_tests {
     }
 
     /// Merging by region puts ranges of one allocation together however far
-    /// apart they lie, and a failed asking is split at the widest gap (where
-    /// one allocation ends and the next begins).
+    /// apart they lie, up to what one answer holds.
     #[test]
     fn ranges_of_a_region_are_asked_about_together() {
         let far = (16 << 20) / PAGE;
@@ -2951,13 +2934,6 @@ mod parts_tests {
         // No asking covers more than its answer can hold, however close.
         let pieces = [(0, 1), (AHEAD_MAX + 1, AHEAD_MAX + 2)];
         assert_eq!(ahead_groups(&pieces, AHEAD_MAX).len(), 2);
-        // A failed asking splits where the ranges are farthest apart.
-        let pieces = [(0, 1), (2, 3), (100, 101), (102, 103), (104, 105)];
-        assert_eq!(split_at(&pieces, false), 2);
-        assert_eq!(split_at(&pieces, true), 2);
-        let pieces = [(0, 1), (2, 3), (4, 5), (100, 101), (102, 103)];
-        assert_eq!(split_at(&pieces, false), 2);
-        assert_eq!(split_at(&pieces, true), 3);
     }
 }
 
