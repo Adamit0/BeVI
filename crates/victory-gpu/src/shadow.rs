@@ -2253,6 +2253,83 @@ fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
 }
 
+/// Whether [`Shadow::merge_under_writes`] compares only the parts of a page
+/// the write watch names as written (`VICTORY_UNDER_PARTS=1`; off: the whole
+/// 64 KiB page, as before).
+///
+/// The write watch keeps the 4 KiB parts the kernel reported
+/// ([`crate::watch::parts_written`]), but a page is the unit of `copied` and
+/// the merge compared the whole page: in the world 135 pages a frame held
+/// 0.65 MB changed of 8.6 MB compared. A part the title did not write since
+/// the copy took the page is in the copy already.
+pub(crate) fn under_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNDER_PARTS").is_some_and(|v| v != "0"))
+}
+
+/// The size of a part of a page, as [`crate::watch::parts_written`] names
+/// them.
+const UNDER_PART: usize = PAGE / 16;
+
+/// Since the last frame line, with [`under_parts`]: the parts of the pages
+/// looked at that were compared, and those left out because the write watch
+/// named nothing there.
+static PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`PARTS`], taken.
+pub(crate) fn part_stats() -> [u64; 2] {
+    [0, 1].map(|i| PARTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// [`Shadow::merge_page_under_writes`] with [`under_parts`]: the runs of
+/// `title` against `held` within the parts `parts` names (a bit for each
+/// [`UNDER_PART`] of the page `lo` lies in), as offsets in the page's slice;
+/// `words`: whole words ([`word_runs`]), else bytes ([`changed_runs`]).
+fn part_runs(lo: usize, title: &[u8], held: &[u8], parts: u16, words: bool) -> Vec<(usize, usize)> {
+    let page = (lo / PAGE) * PAGE;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for k in 0..16 {
+        let part_start = page + k * UNDER_PART;
+        let from = part_start.max(lo);
+        let to = (part_start + UNDER_PART).min(lo + title.len());
+        if from >= to || parts >> k & 1 == 0 {
+            continue;
+        }
+        let (from, to) = (from - lo, to - lo);
+        let part = if words {
+            word_runs(lo + from, &title[from..to], &held[from..to])
+        } else {
+            changed_runs(&title[from..to], &held[from..to])
+        };
+        for (at, n) in part {
+            match runs.last_mut() {
+                Some((a, m)) if *a + *m == at + from => *m += n,
+                _ => runs.push((at + from, n)),
+            }
+        }
+    }
+    runs
+}
+
+/// The parts of `[lo, lo + n)` (one page) that `parts` names, and all of
+/// them: what [`under_parts`] compared and left out.
+fn part_counts(lo: usize, n: usize, parts: u16) -> (u64, u64) {
+    let page = (lo / PAGE) * PAGE;
+    let (mut named, mut all) = (0, 0);
+    for k in 0..16 {
+        let from = (page + k * UNDER_PART).max(lo);
+        let to = (page + (k + 1) * UNDER_PART).min(lo + n);
+        if from >= to {
+            continue;
+        }
+        all += 1;
+        if parts >> k & 1 != 0 {
+            named += 1;
+        }
+    }
+    (named, all)
+}
+
 /// What shaders wrote goes into title memory from `at` on: `title` is what
 /// was read there, `merged` the same with their bytes put in. Only the
 /// dwords that differ are written. The whole stretch from the first changed
@@ -2796,6 +2873,43 @@ mod parts_tests {
                 (at(14, 9), at(14, 9) + 7, true),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod under_part_tests {
+    use super::{PAGE, part_runs};
+
+    /// Parts the write watch did not name are not compared, and the offsets
+    /// are from the stretch looked at.
+    #[test]
+    fn only_the_named_parts_are_compared() {
+        const P: usize = PAGE / 16;
+        let mut title = vec![0u8; PAGE];
+        let held = vec![0u8; PAGE];
+        title[P + 7] = 1;
+        title[2 * P + 5] = 2;
+        title[3 * P + 9] = 3;
+        // Parts 1 and 3: part 2 changed too, but the write watch named it
+        // not, so it is not compared.
+        assert_eq!(part_runs(0, &title, &held, 1 << 1 | 1 << 3, false), vec![(P + 7, 1), (3 * P + 9, 1)]);
+        // Cut to the stretch looked at: the page's end in the middle of part 2.
+        assert_eq!(part_runs(0, &title[..2 * P + 6], &held[..2 * P + 6], 1 << 2, false), vec![(2 * P + 5, 1)]);
+        // And its start in the middle of part 1: offsets are from there.
+        let lo = P + 4;
+        assert_eq!(part_runs(lo, &title[lo..], &held[lo..], 1 << 1, false), vec![(3, 1)]);
+        assert_eq!(part_runs(lo, &title[lo..], &held[lo..], 1 << 2, false), vec![(P + 1, 1)]);
+    }
+
+    /// Whole words go up whole, as without the parts.
+    #[test]
+    fn named_parts_compared_by_words_keep_their_words() {
+        const P: usize = PAGE / 16;
+        let mut title = vec![0u8; PAGE];
+        let held = vec![0u8; PAGE];
+        title[P + 8..P + 12].copy_from_slice(&[1, 2, 3, 4]);
+        title[2 * P + 8..2 * P + 12].copy_from_slice(&[5, 6, 7, 8]);
+        assert_eq!(part_runs(0, &title, &held, 1 << 1, true), vec![(P + 8, 4)]);
     }
 }
 
@@ -3628,13 +3742,39 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
-            let stale: Vec<usize> = {
+            let (stale, taken): (Vec<usize>, Vec<u64>) = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                let stale = stale_pages_in(base, &copied, a, e, &written);
+                // The asking each page was taken at, for the parts written
+                // since: read under the same lock, so that a refresh of the
+                // page cannot have moved it meanwhile.
+                let taken: Vec<u64> = if under_parts() {
+                    stale.iter().map(|&page| copied.get(page - base).copied().unwrap_or(0)).collect()
+                } else {
+                    Vec::new()
+                };
+                (stale, taken)
             };
             if stale.is_empty() {
                 continue;
             }
+            // The parts written since the copy took each page (with
+            // `VICTORY_UNDER_PARTS`): a page never taken is compared whole,
+            // its bytes may be older than tracking.
+            let parts: Vec<u16> = if under_parts() {
+                let pages: Vec<(usize, u64)> = stale.iter().copied().zip(taken.iter().copied()).collect();
+                let mut parts = crate::watch::parts_written(&pages);
+                for (part, &(_, at)) in parts.iter_mut().zip(&pages) {
+                    // A page never taken, or with no part named, is compared
+                    // whole: only then is all of it known.
+                    if at == 0 || *part == 0 {
+                        *part = u16::MAX;
+                    }
+                }
+                parts
+            } else {
+                Vec::new()
+            };
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -3673,7 +3813,8 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    let part = parts.get(i).copied().unwrap_or(u16::MAX);
+                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, part, &left) };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -3728,8 +3869,9 @@ impl Shadow {
 
     /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
     /// page, compared with the reference, which begins at `held`, and put in.
-    /// The runs that changed, none if it cannot be read, and an error if
-    /// there were more to copy one by one than `left`.
+    /// With [`under_parts`] only the parts `parts` names are compared. The
+    /// runs that changed, none if it cannot be read, and an error if there
+    /// were more to copy one by one than `left`.
     ///
     /// # Safety
     /// The reference holds the copy's length, and nothing else writes these
@@ -3739,6 +3881,7 @@ impl Shadow {
         lo: usize,
         n: usize,
         held: *mut u8,
+        parts: u16,
         left: &std::sync::atomic::AtomicI64,
     ) -> Result<Option<Vec<(usize, usize)>>, ()> {
         thread_local! {
@@ -3758,13 +3901,22 @@ impl Shadow {
                 std::time::Instant::now()
             };
             MERGED[0].fetch_add(1, Ordering::Relaxed);
+            if under_parts() {
+                let (named, all) = part_counts(lo, n, parts);
+                PARTS[0].fetch_add(named, Ordering::Relaxed);
+                PARTS[1].fetch_add(all - named, Ordering::Relaxed);
+            }
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
-                let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                let runs = if parts == u16::MAX {
+                    if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) }
+                } else {
+                    part_runs(lo, title, held, parts, crate::host::words_under())
+                };
                 #[cfg(feature = "diagnostics")]
                 let putting = {
                     crate::host::under_count(11, finding.elapsed().as_nanos() as u64);
@@ -3786,7 +3938,7 @@ impl Shadow {
                 crate::host::under_count(12, putting.elapsed().as_nanos() as u64);
                 return Ok(Some(runs));
             }
-            let runs = changed_runs(title, held);
+            let runs = if parts == u16::MAX { changed_runs(title, held) } else { part_runs(lo, title, held, parts, false) };
             for &(r, m) in &runs {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are

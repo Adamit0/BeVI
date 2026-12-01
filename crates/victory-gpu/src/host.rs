@@ -3960,12 +3960,13 @@ fn late_line(frames: f64) {
     if late_exact() {
         let [pages, runs, bytes, paged] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         let u: Vec<f64> = UNDER.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let parts: [f64; 2] = crate::shadow::part_stats().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
              {runs:.0} changed runs, {:.2} MB; {:.2} ms going over {:.0} refreshes for {:.0} copies shaders may write, \
              {:.2} ms putting the bytes in ({:.2} of them comparing pages; {:.2} asking about {:.0} ranges, {:.0} kernel askings, \
              {:.0} of them refused, {:.2} ms in the kernel; {:.2} ms waiting for the copies' locks; of pages of copies in the card's memory {:.2} ms reading, \
-             {:.2} finding the changed words, {:.2} putting them in)",
+             {:.2} finding the changed words, {:.2} putting them in){}",
             bytes / (1 << 20) as f64,
             u[0] / 1e6,
             u[2],
@@ -3981,6 +3982,11 @@ fn late_line(frames: f64) {
             u[10] / 1e6,
             u[11] / 1e6,
             u[12] / 1e6,
+            if crate::shadow::under_parts() {
+                format!("; {:.0} of {:.0} 4 KiB parts compared (VICTORY_UNDER_PARTS)", parts[0], parts[0] + parts[1])
+            } else {
+                String::new()
+            },
         );
     }
 }
