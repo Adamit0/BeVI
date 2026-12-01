@@ -8107,9 +8107,11 @@ fn split_line(frames: f64) {
         e[1] / 1e3,
     );
     let o: Vec<f64> = crate::watch::once_asks().iter().map(|&n| n as f64 / frames).collect();
+    let g: Vec<f64> = crate::watch::region_asks().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "the submission's one asking per frame: {:.1} ms asking ranges together, {:.0} kernel askings, {:.0} of them refused, \
-         {:.1} ms in the kernel; {:.1} ms asking the rest one by one, {:.0} kernel askings, {:.0} of them refused, {:.1} ms in the kernel",
+         {:.1} ms in the kernel; {:.1} ms asking the rest one by one, {:.0} kernel askings, {:.0} of them refused, {:.1} ms in the kernel \
+         (VICTORY_WATCH_REGIONS: {:.0} askings by close ranges, {:.0} by region)",
         o[0] / 1e6,
         o[1],
         o[2],
@@ -8118,6 +8120,8 @@ fn split_line(frames: f64) {
         o[5],
         o[6],
         o[7] / 1e6,
+        g[0],
+        g[1],
     );
     let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let cut = CUT.swap(0, Ordering::Relaxed) as f64 / frames;
