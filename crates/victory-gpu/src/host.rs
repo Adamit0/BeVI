@@ -7973,9 +7973,11 @@ impl std::hash::Hasher for AddressHash {
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
-/// those known to copy nothing, and those done on several threads.
+/// those known to copy nothing, those done on several threads, and those of
+/// the former dropped before any thread was woken for them
+/// ([`known_first`]).
 #[cfg(feature = "diagnostics")]
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FLUSHES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last frame-rate line: the pieces [`cut_spans`] made beside the
 /// spans it was given (`VICTORY_REFRESH_SPLIT`).
@@ -8077,8 +8079,9 @@ fn split_line(frames: f64) {
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
-         writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
-         several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
+         writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({:.0} \
+         before any thread, VICTORY_REFRESH_KNOWN), {:.0} on several threads, {:.1} one at a time in {:.0} before shader writes; copies \
+         and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
          for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
@@ -8090,6 +8093,7 @@ fn split_line(frames: f64) {
         f[0],
         f[1],
         f[2],
+        f[4],
         f[3],
         ms[9],
         ms[10] * 1e6,
@@ -8249,6 +8253,39 @@ mod wide_refresh_tests {
         assert!(wide_refresh_enabled(Some("1"), Some(1)));
         assert!(!wide_refresh_enabled(Some("0"), Some(16)));
         assert!(wide_refresh_enabled(Some("auto"), Some(4)));
+    }
+}
+
+/// Whether a submission's refreshes that are known to copy nothing are dropped
+/// before the wide threads and the flush's bookkeeping are reached
+/// (`VICTORY_REFRESH_KNOWN=1`; off by default).
+///
+/// Most of the steps a submission refreshes copy nothing (7,466 of 8,492 on the
+/// tester's RTX 5070 Ti, 2026-11-30). They were told so in the worker that was
+/// woken for them, one at a time. With this switch they are told so in one pass
+/// where the submission's asking has just run, before any thread is woken and
+/// before the flush counts them, and only what may have changed is spread. The
+/// copies refreshed, and so what the card sees, are the same.
+fn known_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| known_first_enabled(std::env::var_os("VICTORY_REFRESH_KNOWN").as_deref()))
+}
+
+fn known_first_enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+mod known_first_tests {
+    use super::known_first_enabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn known_refreshes_are_dropped_early_only_when_asked() {
+        assert!(!known_first_enabled(None));
+        assert!(!known_first_enabled(Some(OsStr::new("0"))));
+        assert!(!known_first_enabled(Some(OsStr::new("yes"))));
+        assert!(known_first_enabled(Some(OsStr::new("1"))));
     }
 }
 
@@ -8840,16 +8877,21 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // many: then beside the others. With [`known_first`] they are said so
+        // in one pass before any thread and before the spread counts them,
+        // however many: the asking before the front has run, or the ask_ahead
+        // below does, so the journal answers.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        let all_many = spans.len() > FEW;
+        let known = known_first();
+        let many = all_many && !known;
         #[cfg(feature = "diagnostics")]
         {
             front.front(0);
-            FRONT[11].fetch_add(u64::from(many), Ordering::Relaxed);
+            FRONT[11].fetch_add(u64::from(all_many), Ordering::Relaxed);
         }
-        if !many {
+        if !known && !all_many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
@@ -8874,6 +8916,17 @@ impl Batch {
         {
             front.front(2);
             FRONT[8].fetch_add(due.len() as u64, Ordering::Relaxed);
+        }
+        if known {
+            #[cfg(feature = "diagnostics")]
+            let all = spans.len();
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            #[cfg(feature = "diagnostics")]
+            {
+                let skipped = (all - spans.len()) as u64;
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                FLUSHES[4].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -9067,10 +9120,13 @@ impl Batch {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
+        // once a frame: on the threads, below.) With [`known_first`] they are
+        // all told so in one pass after the asking below, before any thread
+        // and before the spread counts them.
         const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        let known = light && known_first();
+        if light && !known && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -9093,6 +9149,21 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        if known {
+            // The asking stands now: what it found lets the copies that would
+            // copy nothing be told so here, before a thread is woken for them.
+            let started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let all = self.refreshes.len();
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                let skipped = (all - self.refreshes.len()) as u64;
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                FLUSHES[4].fetch_add(skipped, Ordering::Relaxed);
+            }
+        }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -9106,7 +9177,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if !known && refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
