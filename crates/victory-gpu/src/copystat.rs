@@ -860,7 +860,18 @@ fn log_memory() {
     );
     {
         let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let let_go = crate::pool::staging_let_go();
+        let evicted = if crate::pool::staging_evict_on() {
+            format!(
+                "; {} empty staging blocks let go for want of the PC's memory since the start ({} MB, \
+                 VICTORY_STAGING_EVICT=1)",
+                let_go[0],
+                let_go[1] >> 20
+            )
+        } else {
+            String::new()
+        };
+        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers{evicted}");
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
