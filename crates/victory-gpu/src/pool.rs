@@ -38,6 +38,36 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
+/// Whether empty blocks of staging buffers are let go when the PC's free
+/// memory is short (`VICTORY_STAGING_EVICT=1`; off by default).
+///
+/// A staging block is 64 MiB of the PC's memory kept for the next staging
+/// buffer, and until now how many stayed was the card's choice alone
+/// ([`SPARES`]). The RTX 5070 Ti run had 386 MB of the PC's memory free
+/// with six of them (384 MB, the figure the memory line gives). An empty
+/// block holds nothing any list names: every piece of it was given back and
+/// [`REST`] has passed, so letting it go changes nothing the card sees.
+fn staging_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGING_EVICT"))
+}
+
+/// How many empty staging blocks may stay for `avail` bytes of free
+/// physical memory ([`staging_evict`]).
+fn staging_spares(avail: Option<u64>) -> usize {
+    const GIB: u64 = 1 << 30;
+    match avail {
+        Some(avail) if avail < GIB => 0,
+        Some(avail) if avail < 2 * GIB => 1,
+        Some(avail) if avail < 4 * GIB => 2,
+        _ => STAGING_KEPT,
+    }
+}
+
+/// Empty staging blocks [`trim_staging`] let go since the start, and their
+/// bytes.
+static EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
@@ -298,9 +328,67 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    /// Drops whole-empty blocks past `keep`: how many, and their bytes. A
+    /// whole block has every piece back, so no list and no card command
+    /// names it.
+    fn trim(&mut self, keep: usize) -> (u64, u64) {
+        let (mut empty, mut dropped) = (0, 0);
+        for block in &mut self.blocks {
+            if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if empty >= keep {
+                    *block = None;
+                    dropped += 1;
+                }
+                empty += 1;
+            }
+        }
+        (dropped, dropped * BLOCK)
+    }
+
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+}
+
+/// Lets go of the empty staging blocks beyond what the PC's free memory
+/// leaves ([`staging_spares`]); called once a second by the sweep. Nothing
+/// while [`staging_evict`] is off, as before.
+pub(crate) fn trim_staging() {
+    if !staging_evict() {
+        return;
+    }
+    let avail = crate::host::available_physical_ram();
+    let keep = SPARES.load(Ordering::Relaxed).min(staging_spares(avail));
+    let mut staging = lock(&STAGING);
+    // Pieces that rested long enough are free first, so that a block with
+    // nothing left in it is seen as such.
+    staging.rested(now());
+    let (dropped, bytes) = staging.trim(keep);
+    staging.spare = keep;
+    drop(staging);
+    EVICTED[0].fetch_add(dropped, Ordering::Relaxed);
+    EVICTED[1].fetch_add(bytes, Ordering::Relaxed);
+    if dropped > 0 {
+        crate::host::trail(|| {
+            format!(
+                "sweep: {dropped} empty staging blocks let go for want of the PC's memory ({} MB, VICTORY_STAGING_EVICT=1)",
+                bytes >> 20
+            )
+        });
+    }
+}
+
+/// Empty staging blocks [`trim_staging`] let go since the start, and their
+/// bytes, for the memory line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staging_let_go() -> [u64; 2] {
+    [EVICTED[0].load(Ordering::Relaxed), EVICTED[1].load(Ordering::Relaxed)]
+}
+
+/// Whether [`trim_staging`] is on, for the memory line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staging_evict_on() -> bool {
+    staging_evict()
 }
 
 /// A mapped upload buffer's memory.
@@ -558,6 +646,53 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    /// The staging blocks kept as the PC's free memory falls: none while it
+    /// is nearly out (the RTX 5070 Ti run had 386 MB), the old count once it
+    /// has room.
+    #[test]
+    fn staging_blocks_stay_by_the_pcs_free_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(staging_spares(Some(386 << 20)), 0);
+        assert_eq!(staging_spares(Some(GIB - 1)), 0);
+        assert_eq!(staging_spares(Some(GIB)), 1);
+        assert_eq!(staging_spares(Some(2 * GIB - 1)), 1);
+        assert_eq!(staging_spares(Some(2 * GIB)), 2);
+        assert_eq!(staging_spares(Some(4 * GIB - 1)), 2);
+        assert_eq!(staging_spares(Some(4 * GIB)), STAGING_KEPT);
+        assert_eq!(staging_spares(None), STAGING_KEPT);
+    }
+
+    /// Empty staging blocks past what is kept go, and one still in use or
+    /// still resting stays.
+    #[test]
+    fn empty_staging_blocks_past_the_limit_are_let_go() {
+        let mut pool: Pool<u32> = Pool::new(1);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mut taken = Vec::new();
+        for _ in 0..6 {
+            taken.push(pool.take(BLOCK / 2, 65536, 0, make).unwrap().0);
+        }
+        assert_eq!((pool.blocks(), made.get()), (3, 3));
+        // One piece of the last block is not given back: that block stays.
+        let in_use = taken.pop().unwrap();
+        for piece in taken {
+            pool.give(piece, 0);
+        }
+        pool.rested(REST);
+        // The card's own spare count is not the limit here.
+        assert_eq!(pool.blocks(), 2, "one block still holds a piece, one stays empty");
+        let (dropped, bytes) = pool.trim(0);
+        assert_eq!((dropped, bytes, pool.blocks()), (1, BLOCK, 1));
+        pool.give(in_use, 0);
+        pool.rested(2 * REST);
+        assert_eq!(pool.trim(0), (1, BLOCK));
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]

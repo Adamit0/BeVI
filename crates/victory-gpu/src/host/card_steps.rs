@@ -378,6 +378,91 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     Ok(out)
 }
 
+/// Whether the plan of the steps is kept from one call to the next and used
+/// where the steps are alike (`VICTORY_CARD_PLAN_KEPT=1`; off by default).
+///
+/// Why: some 2,000 fills a frame are done on the card (run of 2026-11-30)
+/// and each submission's plan was made anew, allocating its vectors and
+/// looking at every step of the submission again. [`plan`] is the same for
+/// the same steps, so the one before can be used.
+fn plan_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_PLAN_KEPT"))
+}
+
+/// Whether [`plan`] would look at the same things in `a` and `b`: it looks
+/// at no [`Does::Refresh`], only that one stands where the other does, so
+/// their values may differ.
+fn alike_steps(a: &[Does], b: &[Does]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (Does::Refresh { .. }, Does::Refresh { .. }) => true,
+            _ => a == b,
+        })
+}
+
+/// The plan of the previous call, and the steps it was made from.
+#[derive(Default)]
+struct KeptPlan {
+    does: Vec<Does>,
+    stage: u32,
+    by_order: bool,
+    valid: bool,
+    chosen: Vec<(usize, u32)>,
+    /// Why the last call was refused, if it was.
+    err: Option<&'static str>,
+}
+
+impl KeptPlan {
+    /// [`plan`] of `does`, or the one of the call before when it was made
+    /// from alike steps and the same `stage` and `by_order`; the second
+    /// value says whether it was that one.
+    fn choose(&mut self, does: &[Does], stage: u32, by_order: bool) -> (Result<Vec<(usize, u32)>, &'static str>, bool) {
+        if self.valid && self.stage == stage && self.by_order == by_order && alike_steps(&self.does, does) {
+            let chosen = match self.err {
+                Some(err) => Err(err),
+                None => Ok(self.chosen.clone()),
+            };
+            return (chosen, true);
+        }
+        let made = plan(does, stage, by_order, &mut None);
+        self.does.clear();
+        self.does.extend_from_slice(does);
+        self.stage = stage;
+        self.by_order = by_order;
+        self.valid = true;
+        match &made {
+            Ok(chosen) => {
+                self.err = None;
+                self.chosen.clear();
+                self.chosen.extend_from_slice(chosen);
+            }
+            Err(err) => self.err = Some(*err),
+        }
+        (made, false)
+    }
+}
+
+thread_local! {
+    static LAST_PLAN: std::cell::RefCell<KeptPlan> = std::cell::RefCell::new(KeptPlan::default());
+}
+
+/// Since the last frame-rate line: plans taken from the one before, and made
+/// anew (`VICTORY_CARD_PLAN_KEPT`).
+static PLANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`plan`] of the steps, from the call before where they are alike
+/// ([`plan_kept`]).
+fn chosen_plan(does: &[Does]) -> Result<Vec<(usize, u32)>, &'static str> {
+    let (stage, by_order) = (stage(), placed_order());
+    if !plan_kept() {
+        return plan(does, stage, by_order, &mut None);
+    }
+    let (chosen, kept) = LAST_PLAN.with(|last| last.borrow_mut().choose(does, stage, by_order));
+    PLANS[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
+    chosen
+}
+
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
 /// date in `[from, to)`.
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
@@ -710,7 +795,7 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let chosen = chosen_plan(&does)?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -932,14 +1017,18 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let p: Vec<f64> = PLANS.iter().map(|p| p.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {:.1} plans kept of {:.1} (VICTORY_CARD_PLAN_KEPT={})",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        p[0],
+        p[0] + p[1],
+        if plan_kept() { 1 } else { 0 },
     );
     #[cfg(feature = "diagnostics")]
     {
@@ -1010,6 +1099,44 @@ mod tests {
             copy(4900, 9000, 100, false),
         ];
         assert_eq!(planned(&does), [(0, 0)]);
+    }
+
+    /// The plan of the call before is used where the steps are alike, and
+    /// made anew where they differ.
+    #[test]
+    fn alike_steps_keep_the_plan() {
+        let mut kept = KeptPlan::default();
+        let does = [
+            copy(1000, 5000, 100, true),
+            Does::Refresh { shadow: 1, from: 0, to: 9000 },
+            fill(1099, 64, false),
+        ];
+        let (first, reused) = kept.choose(&does, 2, true);
+        assert!(!reused);
+        assert_eq!(first, plan(&does, 2, true, &mut None));
+        // (The plan does not look at a refresh.)
+        let mut other = does;
+        other[1] = Does::Refresh { shadow: 2, from: 100, to: 200 };
+        let (again, reused) = kept.choose(&other, 2, true);
+        assert!(reused);
+        assert_eq!(again, first);
+        // Another step, stage or order is a plan of its own.
+        let mut changed = does;
+        changed[2] = fill(2000, 64, false);
+        for (stage, by_order) in [(2, true), (1, true), (2, false)] {
+            let (made, reused) = kept.choose(&changed, stage, by_order);
+            assert!(!reused);
+            assert_eq!(made, plan(&changed, stage, by_order, &mut None));
+            let (_, reused) = kept.choose(&changed, stage, by_order);
+            assert!(reused);
+        }
+        // A refusal is kept too.
+        let mut kept = KeptPlan::default();
+        let run = [Does::Run];
+        let (err, reused) = kept.choose(&run, 2, true);
+        assert!(err.is_err() && !reused);
+        let (err, reused) = kept.choose(&run, 2, true);
+        assert!(err.is_err() && reused);
     }
 
     /// What depends on a taken step, or it on it, is taken too, on the level

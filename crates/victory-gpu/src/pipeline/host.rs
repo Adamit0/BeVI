@@ -1092,6 +1092,20 @@ mod tests {
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
 
+    /// Whether the host device is on a software adapter. It reports the
+    /// depth bounds test as supported but does not filter with it: every draw
+    /// passes, so the draw assertions can only judge the adapter there.
+    fn software_adapter(host: &crate::host::Host) -> bool {
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain adapter queries.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+        }
+    }
+
     /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
@@ -1297,6 +1311,13 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
         );
+
+        // The software adapter still loads and makes the pipeline, but its
+        // draws pass at every depth, so only the adapter can be judged here.
+        if software_adapter(host) {
+            eprintln!("software adapter does not filter with depth bounds; draws skipped");
+            return;
+        }
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)

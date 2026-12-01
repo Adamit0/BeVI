@@ -50,6 +50,8 @@ use crate::object::Object;
 /// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
 pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
+/// Who must have signed the interposer (and the NGX DLLs it loads).
+const NVIDIA: &str = "NVIDIA";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
 const ENGINE_VERSION: &CStr = c"VIctory 0.1";
@@ -83,8 +85,8 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// The switches; an unknown mode or preset name is an error where DLSS
-    /// or an FSR path uses it.
+    /// The switches; an unknown mode name is an error where DLSS or an FSR
+    /// path uses it, an unknown preset name where DLSS does.
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
@@ -120,25 +122,25 @@ impl Asked {
     }
 }
 
-/// `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET`: validated only when DLSS
-/// or an FSR path (the title's or the PC upscaler) uses them, so a bad value
-/// is no error with all off; a blank value names nothing, as if it were
-/// unset.
+/// `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET`: the mode is validated when
+/// DLSS or an FSR path (the title's or the PC upscaler) uses it, the preset
+/// only when DLSS does (an FSR path has none), so a bad value is no error
+/// with all off; a blank value names nothing, as if it were unset.
 fn mode_and_preset(
     mode: Option<String>,
     preset: Option<String>,
     dlss: bool,
     fsr_path: bool,
 ) -> Result<(Mode, u32), String> {
-    let validate = dlss || fsr_path;
+    let validate_mode = dlss || fsr_path;
     let mode = match mode.filter(|v| !v.trim().is_empty()) {
-        Some(name) if validate => Mode::from_name(&name).ok_or_else(|| {
+        Some(name) if validate_mode => Mode::from_name(&name).ok_or_else(|| {
             format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
         })?,
         _ => Mode::Quality,
     };
     let preset = match preset.filter(|v| !v.trim().is_empty()) {
-        Some(name) if validate => plan::preset(&name)
+        Some(name) if dlss => plan::preset(&name)
             .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
         _ => 0,
     };
@@ -371,7 +373,9 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
     }
-    verify_signature(&path)?;
+    // The interposer must be NVIDIA's; the open handle keeps that file the
+    // one loaded below.
+    let _checked = verify_signature(&path, NVIDIA)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
     // The folder Streamline is given, absolute as the interposer's path is
@@ -524,15 +528,102 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
-/// without going online.
-pub fn verify_signature(path: &Path) -> Result<(), String> {
+/// A DLL file held open, read-only and without write or delete sharing, from
+/// its signature check until after it has loaded.
+pub struct Checked(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for Checked {
+    fn drop(&mut self) {
+        // SAFETY: this owns the handle CreateFileW returned.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Whether the certificate name `name` is the expected `publisher`: a part of
+/// the subject, compared without case ("NVIDIA", "Advanced Micro Devices").
+fn signed_by(name: &str, publisher: &str) -> bool {
+    name.to_ascii_lowercase().contains(publisher.to_ascii_lowercase().as_str())
+}
+
+// `windows-sys` does not bind these two; wintrust.h declares them so, and
+// `WinVerifyTrust` already links wintrust.
+#[link(name = "wintrust")]
+unsafe extern "system" {
+    #[link_name = "WTHelperProvDataFromStateData"]
+    fn prov_data_from_state(state: windows_sys::Win32::Foundation::HANDLE) -> *mut c_void;
+    #[link_name = "WTHelperGetProvSignerFromChain"]
+    fn prov_signer_from_chain(
+        data: *mut c_void,
+        signer: u32,
+        counter_signer: i32,
+        counter_signer_index: u32,
+    ) -> *mut c_void;
+}
+
+/// The signing certificate's simple display name (its common name), from the
+/// state data a successful `WinVerifyTrust` left.
+///
+/// SAFETY: `state` is the `hWVTStateData` of a successful verify, not yet
+/// closed.
+unsafe fn signer_name(state: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
+    use windows_sys::Win32::Security::WinTrust::WTHelperGetProvCertFromChain;
+    // SAFETY: the caller's verified state.
+    let provider = unsafe { prov_data_from_state(state) };
+    if provider.is_null() {
+        return None;
+    }
+    // SAFETY: the first signer of that state.
+    let signer = unsafe { prov_signer_from_chain(provider, 0, 0, 0) };
+    if signer.is_null() {
+        return None;
+    }
+    // SAFETY: its first certificate.
+    let cert = unsafe { WTHelperGetProvCertFromChain(signer.cast(), 0) };
+    let cert = unsafe { cert.as_ref() }?;
+    let cert = cert.pCert;
+    if cert.is_null() {
+        return None;
+    }
+    // SAFETY: a certificate and an out size query.
+    let len = unsafe { CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), std::ptr::null_mut(), 0) };
+    if len <= 1 {
+        return None;
+    }
+    let mut name = vec![0u16; len as usize];
+    // SAFETY: room for `len` units, as asked.
+    let written = unsafe { CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), name.as_mut_ptr(), len) };
+    if written <= 1 || written > len {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..written as usize - 1]))
+}
+
+/// The Authenticode signature of `path`, made by `publisher` (NVIDIA for
+/// Streamline, Advanced Micro Devices for the PC FSR DLL), checked without
+/// going online. The returned handle holds the file, with no write or delete
+/// sharing, so that what was checked is what is loaded next.
+pub fn verify_signature(path: &Path, publisher: &str) -> Result<Checked, String> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::WinTrust::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+    };
     let file = wide(path);
+    // Read-only, and letting nothing write or delete it: it cannot be replaced
+    // or changed between this check and its load.
+    // SAFETY: a NUL-terminated path; the handle is ours.
+    let handle = unsafe {
+        CreateFileW(file.as_ptr(), GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!("{} cannot be opened ({})", path.display(), std::io::Error::last_os_error()));
+    }
+    let held = Checked(handle);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: file.as_ptr(),
-        hFile: std::ptr::null_mut(),
+        hFile: handle,
         pgKnownSubject: std::ptr::null_mut(),
     };
     let mut data = WINTRUST_DATA {
@@ -548,14 +639,27 @@ pub fn verify_signature(path: &Path) -> Result<(), String> {
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: filled structures that live through both calls.
     let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    // The signer's name is in the state the check made: read it before that
+    // state is closed.
+    let signer = if code == 0 {
+        // SAFETY: a successful check's state data, still open.
+        unsafe { signer_name(data.hWVTStateData) }
+    } else {
+        None
+    };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+    if code != 0 {
+        return Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32));
     }
+    let Some(signer) = signer else {
+        return Err(format!("{}: the signer's name cannot be read", path.display()));
+    };
+    if !signed_by(&signer, publisher) {
+        return Err(format!("{} is signed by {signer}, not by {publisher}", path.display()));
+    }
+    Ok(held)
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
@@ -820,6 +924,7 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
+/// With [`calls`] held: `slGetNewFrameToken` is not thread safe.
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
     let mut token = std::ptr::null_mut();
     // SAFETY: an out pointer and an index.
@@ -870,12 +975,16 @@ pub fn upscale(up: &Upscale) -> Taken {
                     }
                     true
                 }
-                // Nothing wrote the output: a plain upscaling does, there.
-                Evaluated::Failed => crate::upscale_fallback::record_on(host, &up),
-                // Streamline may have changed bindings before failing.
-                Evaluated::FailedLate => {
-                    crate::upscale_fallback::record_on(host, &up);
-                    true
+                // Nothing wrote the output: a plain upscaling does, there,
+                // when the textures are still in the states the list tracked.
+                // A failure at `slEvaluateFeature` may have moved them first
+                // and does not say where, so the plain upscaling is left out
+                // then: its barriers could name a state they are not in. A
+                // late failure still returns true, setting the title's state
+                // again, as bindings may have changed too.
+                outcome => {
+                    let written = outcome.states_known() && crate::upscale_fallback::record_on(host, &up);
+                    written || matches!(outcome, Evaluated::FailedLate)
                 }
             }
         }),
@@ -1058,6 +1167,30 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lets go of the depth and motion vectors kept for frame generation: a
+/// context destroyed, a resize, or frame generation switched off leaves no
+/// present that will tag them, and their host copies need not stay alive.
+/// (The id last tagged stays: a later upscaling's id is larger than it.)
+fn forget_noted() {
+    pending().clear();
+    *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The latest upscaling submitted, taken for a present that last tagged
+/// `presented`: it belongs to this present only if it was submitted after
+/// that one. Taken either way, so a present whose tagging was skipped cannot
+/// leave it for a later frame (whose depth and motion vectors it is not).
+fn take_submitted(presented: u64) -> Option<Noted> {
+    let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    take_latest(&mut latest, presented, |n| n.id)
+}
+
+/// [`take_submitted`]'s choice on the id alone (a test needs no GPU).
+fn take_latest<T>(latest: &mut Option<T>, presented: u64, id: impl FnOnce(&T) -> u64) -> Option<T> {
+    let taken = latest.take()?;
+    (id(&taken) > presented).then_some(taken)
+}
+
 /// A host list that recorded upscaling `id` is submitted (in submission
 /// order, before the present that follows it).
 pub(crate) fn submitted(id: u64) {
@@ -1081,8 +1214,17 @@ enum Evaluated {
     /// It recorded nothing, before Streamline could change anything.
     Failed,
     /// It recorded nothing, but `slEvaluateFeature` failed: Streamline may
-    /// have changed bindings before failing.
+    /// have changed bindings and moved textures before failing, and does not
+    /// say where it left them.
     FailedLate,
+}
+
+impl Evaluated {
+    /// Whether the textures are still in the states the list tracked: not
+    /// after a failure at `slEvaluateFeature`, which may have moved them.
+    fn states_known(&self) -> bool {
+        !matches!(self, Self::FailedLate)
+    }
 }
 
 /// A failed upscaling is warned of the first time and then at powers of two:
@@ -1126,7 +1268,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> Evaluated {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let recorded = match record(host, &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(RecordFailure::Before(why)) => return fail(&why),
         Err(RecordFailure::Evaluated(why)) => {
@@ -1249,17 +1391,21 @@ impl std::fmt::Display for RecordFailure {
     }
 }
 
-/// The DLSS evaluation of `textures` recorded into the open command list
+/// The DLSS evaluation of `textures` recorded into the open host list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
+fn record(list: &crate::host::HostList, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
     let (Some(optimal_of), Some(set_options)) = (functions.dlss_optimal, functions.dlss_set_options) else {
         return Err("no DLSS functions".into());
     };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    // The list names the viewport until it is reset, after its submission
+    // has run: freeing the viewport waits for that ([`upscaler_destroyed`]).
+    viewport_named(list);
     let mut calls = calls();
     let output = camera.output;
     let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
@@ -1321,7 +1467,6 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
-    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
@@ -1357,7 +1502,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list.list.as_raw()) };
     let Some(over_budget) = evaluated(code) else {
         return Err(RecordFailure::Evaluated(format!(
             "slEvaluateFeature: {} ({code})",
@@ -1374,18 +1519,103 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     })
 }
 
-/// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
-/// for it goes once submitted work has run.
-pub fn upscaler_destroyed(context: usize) {
+/// The host lists that recorded a DLSS upscaling naming the viewport, which
+/// keep its resources until they are reset (their submission has run):
+/// [`upscaler_destroyed`] frees the viewport only when none does.
+#[derive(Default)]
+struct ViewportUse {
+    /// Lists that named the viewport and have not been reset since.
+    open: usize,
+    /// The title destroyed its last upscaler while lists were open: free
+    /// when the last one is reset, unless an upscaler records again first.
+    free_when_idle: bool,
+}
+
+impl ViewportUse {
+    const fn new() -> Self {
+        Self { open: 0, free_when_idle: false }
+    }
+
+    /// A list names the viewport (`first` since its reset). An upscaler
+    /// records again: a free still waiting is dropped, and the next destroy
+    /// asks again.
+    fn named(&mut self, first: bool) {
+        if first {
+            self.open += 1;
+        }
+        self.free_when_idle = false;
+    }
+
+    /// A list that named the viewport was reset, after its submission ran:
+    /// whether a free can wait no longer.
+    fn closed(&mut self) -> bool {
+        self.open = self.open.saturating_sub(1);
+        self.open == 0 && std::mem::take(&mut self.free_when_idle)
+    }
+
+    /// The title destroyed its last upscaler: whether the viewport can be
+    /// freed now.
+    fn destroyed(&mut self) -> bool {
+        if self.open == 0 {
+            self.free_when_idle = false;
+            true
+        } else {
+            self.free_when_idle = true;
+            false
+        }
+    }
+}
+
+static VIEWPORT_USE: Mutex<ViewportUse> = Mutex::new(ViewportUse::new());
+
+fn viewport_use() -> std::sync::MutexGuard<'static, ViewportUse> {
+    VIEWPORT_USE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `list` recorded an upscaling that names the DLSS viewport.
+fn viewport_named(list: &crate::host::HostList) {
+    let first = list.mark_dlss_viewport();
+    viewport_use().named(first);
+}
+
+/// A host list that named the DLSS viewport was reset: its commands have
+/// run, so it names it no longer. If the title destroyed its upscaler while
+/// lists were open, the last one frees the viewport.
+pub(crate) fn viewport_list_closed() {
+    let mut use_ = viewport_use();
+    if use_.closed() {
+        // Still held: a new upscaling cannot take the viewport between the
+        // last list's reset and this free.
+        free_viewport();
+    }
+}
+
+/// Frees what DLSS made for the viewport ([`upscaler_destroyed`]).
+fn free_viewport() {
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
-    let _ = context;
-    crate::external::finish_submitted();
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
-    // SAFETY: our viewport; nothing that names it is in flight.
+    // SAFETY: no list that names the viewport is open or in flight, and no
+    // upscaler uses it (a new upscaling drops a waiting free first).
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
+}
+
+/// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
+/// for it goes once submitted work has run, and once every host list that
+/// recorded an upscaling naming the viewport has been reset.
+pub fn upscaler_destroyed(context: usize) {
+    let (Some(_sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
+    let _ = context;
+    crate::external::finish_submitted();
+    // Nothing will tag the depth and motion vectors kept for the old
+    // context's upscalings: let their host copies go.
+    forget_noted();
+    let mut use_ = viewport_use();
+    if use_.destroyed() {
+        free_viewport();
+    }
 }
 
 /// The title's interface composite where the interface is no plane of the
@@ -1622,6 +1852,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
+    // A present that does not tag this frame's upscaling must not leave it
+    // for a later one (a skipped present would put another frame's depth and
+    // motion vectors there): take it here, whatever becomes of this present.
+    let fresh = take_submitted(PRESENTED_ID.load(Relaxed))
+        .map(|n| (n.id, n.depth, n.motion, n.camera));
     // The tagged textures' states are those the submissions before this
     // present left: only the line of submissions orders the two.
     if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
@@ -1646,6 +1881,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         return None;
     };
     let frame = frame as u32;
+    // The token and the markers are Streamline calls that are not thread
+    // safe: under CALLS with the calls below. The lock is let go before the
+    // present itself, which is after this returns.
+    let mut calls = calls();
     let Some(token) = frame_token(sl, frame) else {
         once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
         return None;
@@ -1654,7 +1893,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: a marker for a token of ours.
         unsafe { marker(m, token) };
     };
-    let mut calls = calls();
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
     }
@@ -1662,13 +1900,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -1747,6 +1978,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         calls.reflex_on = on;
     }
     if on != calls.framegen_on {
+        if !on {
+            // Frame generation goes off at this present: nothing will tag the
+            // depth and motion vectors noted for it, so let the copies go.
+            forget_noted();
+        }
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = 2;
@@ -1778,8 +2014,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     } else {
         FG_OFF.fetch_add(1, Relaxed);
     }
-    drop(calls);
+    // The present start marker is the last call before the present: made
+    // under CALLS, which is let go before the Present.
     mark(abi::PRESENT_START);
+    drop(calls);
     Some(Presenting { token, frame })
 }
 
@@ -1795,9 +2033,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+    // The marker and the next frame's token are Streamline calls that are not
+    // thread safe: under CALLS with the state below (the present itself is
+    // already done).
+    let mut calls = calls();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
@@ -1844,6 +2085,9 @@ pub(crate) fn resizing() {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return;
     }
+    // The old buffers' frame is not the next one, and the swap chain's
+    // buffers go: let the depth and motion vectors kept for its tags go too.
+    forget_noted();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut calls = calls();
     if calls.framegen_on {
@@ -1891,7 +2135,7 @@ fn shut_down() -> Option<String> {
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
-    *lock(&SUBMITTED) = None;
+    forget_noted();
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
@@ -1996,7 +2240,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(&list, &textures, &camera, 1.0, id);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -2149,6 +2393,49 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+mod viewport_tests {
+    use super::ViewportUse;
+
+    #[test]
+    fn a_destroyed_upscaler_waits_for_the_lists_that_name_it() {
+        let mut use_ = ViewportUse::new();
+        // Nothing open: the viewport goes at once.
+        assert!(use_.destroyed());
+        use_.named(true);
+        use_.named(true);
+        assert!(!use_.destroyed());
+        assert!(!use_.closed());
+        // The last list reset, after its submission ran: the free is due.
+        assert!(use_.closed());
+    }
+
+    #[test]
+    fn a_new_upscaler_before_the_lists_reset_keeps_the_viewport() {
+        let mut use_ = ViewportUse::new();
+        use_.named(true);
+        assert!(!use_.destroyed());
+        // A new upscaler records on a new list: the waiting free is dropped.
+        use_.named(true);
+        assert!(!use_.closed());
+        assert!(!use_.closed());
+        // The next destroy asks again.
+        assert!(use_.destroyed());
+    }
+
+    #[test]
+    fn more_recording_on_a_list_that_names_it_also_cancels_the_wait() {
+        let mut use_ = ViewportUse::new();
+        use_.named(true);
+        assert!(!use_.destroyed());
+        // The same list records again: still one open list, and an upscaler
+        // exists again.
+        use_.named(false);
+        assert!(!use_.closed());
+        assert!(use_.destroyed());
+    }
+}
+
+#[cfg(test)]
 mod used_tests {
     use super::{EXPOSURE, REACTIVE, framegen_on, plan, used_texture};
 
@@ -2193,6 +2480,36 @@ mod budget_tests {
 }
 
 #[cfg(test)]
+mod failure_tests {
+    use super::Evaluated;
+
+    /// Only a failure at `slEvaluateFeature` leaves the textures' states
+    /// unknown: the plain upscaling is skipped there alone.
+    #[test]
+    fn a_failure_at_evaluate_feature_leaves_the_states_unknown() {
+        assert!(Evaluated::Recorded.states_known());
+        assert!(Evaluated::Failed.states_known());
+        assert!(!Evaluated::FailedLate.states_known());
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::signed_by;
+
+    /// Only NVIDIA may sign Streamline and only AMD may sign the PC FSR DLL.
+    #[test]
+    fn only_the_expected_publisher_is_accepted() {
+        assert!(signed_by("NVIDIA Corporation", "NVIDIA"));
+        assert!(signed_by("NVIDIA Corporation", "nvidia"));
+        assert!(signed_by("Advanced Micro Devices, Inc.", "Advanced Micro Devices"));
+        assert!(!signed_by("Advanced Micro Devices, Inc.", "NVIDIA"));
+        assert!(!signed_by("NVIDIA Corporation", "Advanced Micro Devices"));
+        assert!(!signed_by("Microsoft Windows", "NVIDIA"));
+    }
+}
+
+#[cfg(test)]
 mod asked_tests {
     use super::{Mode, mode_and_preset};
 
@@ -2210,16 +2527,45 @@ mod asked_tests {
             mode_and_preset(value("bogus"), value("bogus"), false, false),
             Ok((Mode::Quality, 0))
         );
-        // The FSR path uses the mode like DLSS does.
+        // The FSR path uses the mode like DLSS does, but has no preset.
         assert!(mode_and_preset(value("bogus"), None, false, true).is_err());
         assert_eq!(
             mode_and_preset(value("balanced"), value("k"), false, true),
-            Ok((Mode::Balanced, 11))
+            Ok((Mode::Balanced, 0))
+        );
+        assert_eq!(
+            mode_and_preset(value("balanced"), value("bogus"), false, true),
+            Ok((Mode::Balanced, 0))
         );
         // Empty and blank name nothing.
         assert_eq!(
             mode_and_preset(value(""), value(" "), true, false),
             Ok((Mode::Quality, 0))
         );
+    }
+}
+
+#[cfg(test)]
+mod noted_tests {
+    use super::take_latest;
+
+    /// A present takes what was submitted, and uses it only if it came after
+    /// the last present: an upscaling left by a present whose tagging was
+    /// skipped is let go, not moved onto a later frame.
+    #[test]
+    fn the_latest_upscaling_is_taken_by_the_next_present() {
+        let mut latest = Some(7u64);
+        assert_eq!(take_latest(&mut latest, 6, |id| *id), Some(7));
+        assert_eq!(latest, None);
+
+        // Submitted after the last present that tagged it (or with a skipped
+        // present in between): not this frame's, and not left for the next.
+        let mut latest = Some(7u64);
+        assert_eq!(take_latest(&mut latest, 7, |id| *id), None);
+        assert_eq!(latest, None);
+
+        // Nothing submitted since the last present.
+        let mut latest: Option<u64> = None;
+        assert_eq!(take_latest(&mut latest, 7, |id| *id), None);
     }
 }

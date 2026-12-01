@@ -60,7 +60,7 @@ scripts\play.ps1 -Exe <path of your copy's executable> -Nvidia -ReadCache local
 |---|---|
 | `-Nvidia` | The settings for GeForce cards: the faster ways (textures sent ahead included), the driver's background shader work off, title buffer copies on the card, and `-Render1080p` |
 | `-Render1080p` | The output at 2560x1440 and the scene drawn at 1920x1080, scaled up by the title's own temporal pass: the card works 40-45 ms a frame instead of 53 |
-| `-RenderHeight 720` or `900` | As `-Render1080p`, the scene drawn at 1280x720 or 1600x900: the card works about half as long as at 1080p, the picture is softer. The frame is then held by the CPU side, not the card |
+| `-RenderHeight 720`, `900` or `1080` | As `-Render1080p`, the scene drawn at 1280x720 or 1600x900: the card works about half as long as at 1080p, the picture is softer. The frame is then held by the CPU side, not the card. `1080` is the same as `-Render1080p` |
 | `-Dlss quality` (or `balanced`, `performance`, `ultraperformance`, `dlaa`) | DLSS in place of the title's FidelityFX upscaling, the scene at that mode's scale in a 1440p output. Experimental, untested on hardware in BeVI; `-Render1080p`/`-RenderHeight` stay set as the fallback if DLSS does not start. See [docs/dlss.md](docs/dlss.md) |
 | `-FrameGen` | DLSS Frame Generation (2x) on the present; needs `-Dlss`, the line of submissions (`VICTORY_THIN` or `VICTORY_ASYNC_SUBMIT`, which `-Safe` does not set), an RTX 40 or later, and hardware-accelerated GPU scheduling |
 | `-Streamline <folder>` | The folder with `sl.interposer.dll` and NVIDIA's DLSS DLLs (`VICTORY_STREAMLINE_DIR`) |

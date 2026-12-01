@@ -27,9 +27,9 @@ the Streamline SDK, logs and screenshots outside the repository.
    ```powershell
    scripts\play.ps1 -Exe <path of your executable> -Nvidia -Dlss quality
    ```
-   With `-Dlss`, the title prints a `display ... is left out` line when DLSS is
-   active; `VICTORY_RENDER_1080P`/`VICTORY_RENDER_HEIGHT` stay set as the
-   fallback if it does not start. Compare with step 3 from the same spot.
+   With `-Nvidia` and `-Dlss`, the run prints a `display ... is left out` line
+   when DLSS is active; `VICTORY_RENDER_1080P`/`VICTORY_RENDER_HEIGHT` stay set
+   as the fallback if it does not start. Compare with step 3 from the same spot.
 5. **Performance.**
    ```powershell
    scripts\play.ps1 -Exe <path of your executable> -Nvidia -Dlss performance
@@ -74,8 +74,10 @@ frame back.
 Do not put game files, logs or screenshots in the repository.
 
 **How to go back.** Stop passing `-Dlss` and `-FrameGen`. `scripts\play.ps1`
-clears the other leftover `VICTORY_*` settings in that window (it keeps
-`VICTORY_STREAMLINE_DIR` and `VICTORY_FSR_DIR`), so the next run is the plain
-one from step 3. If you started `victory.exe` yourself, remove `VICTORY_DLSS`,
-`VICTORY_DLSS_MODE`, `VICTORY_FRAMEGEN`, `VICTORY_NATIVE_1440P`,
+clears the other leftover `VICTORY_*` settings in that window (it keeps the
+path settings: `VICTORY_CONFIG`, `VICTORY_GAME_DIR`, `VICTORY_CACHE_DIR`,
+`VICTORY_DATA_DIR`, `VICTORY_STREAMLINE_DIR` and `VICTORY_FSR_DIR`), so the
+next run is the plain one from step 3. If you started `victory.exe` yourself,
+remove `VICTORY_DLSS`, `VICTORY_DLSS_MODE`, `VICTORY_FRAMEGEN`,
+`VICTORY_NATIVE_1440P`, `VICTORY_FSR_PATH`, `VICTORY_PC_FSR`,
 `VICTORY_STREAMLINE_DIR` and `VICTORY_FSR_DIR` from the environment first.

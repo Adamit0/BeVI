@@ -41,12 +41,12 @@ fn check_cpu_features() -> Result<()> {
 
 /// Whether `VICTORY_FSR_PATH=1` without DLSS must be left out: the title's
 /// shipping FSR4 has only its Series S tables (1280x720 in, 1920x1080 out),
-/// and on Series X at any other size its context fails and the title divides
-/// by zero. (`fidelityfx` makes those sizes for DLSS; Series S runs the path
-/// stock.)
+/// and on either console at any other size its context fails and the title
+/// divides by zero. (`fidelityfx` makes those sizes for DLSS; Series S at
+/// quality runs the path stock.)
 #[cfg(any(windows, test))]
-fn fsr_path_refused(console: Console, render: [u32; 2], output: [u32; 2]) -> bool {
-    matches!(console, Console::SeriesX) && (render, output) != ([1280, 720], [1920, 1080])
+fn fsr_path_refused(render: [u32; 2], output: [u32; 2]) -> bool {
+    (render, output) != ([1280, 720], [1920, 1080])
 }
 
 #[cfg(windows)]
@@ -99,10 +99,13 @@ pub fn run(
     if fsr_path && !available.dlss && !pc_fsr {
         // The title's shipping FSR4 only has its Series S tables (1280x720
         // in, 1920x1080 out). With DLSS on, `fidelityfx` makes the context at
-        // those sizes; without it, on Series X at any other size the context
-        // fails and the title divides by zero.
+        // those sizes; without it, at any other size the context fails and
+        // the title divides by zero. Series S runs its FSR path stock at
+        // those sizes whatever the display, so only its mode may change them.
         let output = if use_1440p {
             [native_1440p::WIDTH, native_1440p::HEIGHT]
+        } else if matches!(console, Console::SeriesS) {
+            [1920, 1080]
         } else {
             std::env::var("VICTORY_DISPLAY_MODE")
                 .ok()
@@ -113,9 +116,9 @@ pub fn run(
                 .unwrap_or([3840, 2160])
         };
         let render = asked.mode.render_size(output);
-        if fsr_path_refused(console, render, output) {
+        if fsr_path_refused(render, output) {
             println!(
-                "upscaling      VICTORY_FSR_PATH=1 is left out on Series X at {}x{}: the title's FSR4 only has its Series S tables (1280x720 to 1920x1080), so its context fails and the title divides by zero; the title's own renderer runs",
+                "upscaling      VICTORY_FSR_PATH=1 is left out at {}x{}: the title's FSR4 only has its Series S tables (1280x720 to 1920x1080), so its context fails and the title divides by zero; the title's own renderer runs",
                 render[0], render[1]
             );
             fsr_path = false;
@@ -686,13 +689,18 @@ mod cpu_check_tests {
 #[cfg(test)]
 mod fsr_path_tests {
     use super::fsr_path_refused;
-    use crate::Console;
 
     #[test]
-    fn fsr_path_is_refused_only_on_series_x_off_the_shipping_size() {
-        assert!(!fsr_path_refused(Console::SeriesX, [1280, 720], [1920, 1080]));
-        assert!(fsr_path_refused(Console::SeriesX, [2560, 1440], [3840, 2160]));
-        assert!(!fsr_path_refused(Console::SeriesS, [2560, 1440], [3840, 2160]));
+    fn fsr_path_is_refused_off_the_shipping_size() {
+        // The Series S tables: 1280x720 in, 1920x1080 out (quality at 1080p).
+        let output = [1920, 1080];
+        assert!(!fsr_path_refused([1280, 720], output));
+        // Another mode at the same output asks another size (balanced, DLAA).
+        assert!(fsr_path_refused([1113, 626], output));
+        assert!(fsr_path_refused([1920, 1080], output));
+        // Another output (or the 1440p patch) is not that size either.
+        assert!(fsr_path_refused([2560, 1440], [3840, 2160]));
+        assert!(fsr_path_refused([1706, 960], [2560, 1440]));
     }
 }
 

@@ -467,11 +467,27 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
 /// bytes.
 static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Counts a staging buffer in when it is made. Every one made is counted out
+/// by its `Drop`, also one that is dropped unused because another thread made
+/// one for the same texture meanwhile ([`staging`]). Counted in only once it
+/// was put in the table, the losing one went out without having come in, and
+/// the memory line's count wrapped (2^64 minus a few, 2026-12-01).
+fn counted(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    STAGED[0].fetch_add(1, Relaxed);
+    STAGED[1].fetch_add(bytes, Relaxed);
+}
+
+/// Counts a staging buffer out when it goes (see [`counted`]).
+fn gone(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    STAGED[0].fetch_sub(1, Relaxed);
+    STAGED[1].fetch_sub(bytes, Relaxed);
+}
+
 impl Drop for Staging {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
+        gone(self.bytes);
     }
 }
 
@@ -1899,6 +1915,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
     });
+    // Counted in before it may be found below to have been made by another
+    // thread already and dropped unused: its `Drop` counts every one out.
+    counted(total);
     let mut map = held.unwrap_or_else(|| STAGING.lock().unwrap_or_else(|e| e.into_inner()));
     let table = map.get_or_insert_with(HashMap::new);
     // Made by another thread while this one made its own: that one, and
@@ -1916,14 +1935,26 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     drop(map);
     drop(old);
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     Some(s)
 }
 
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// A staging buffer made and then dropped unused, because another thread
+    /// made one for the same texture meanwhile (`staging`), leaves the count
+    /// as it was. It used to be counted out without having been counted in,
+    /// and the memory line's count wrapped.
+    #[test]
+    fn a_staging_made_and_dropped_unused_leaves_the_count_as_it_was() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = [super::STAGED[0].load(Relaxed), super::STAGED[1].load(Relaxed)];
+        super::counted(4096);
+        super::gone(4096);
+        let after = [super::STAGED[0].load(Relaxed), super::STAGED[1].load(Relaxed)];
+        assert_eq!(after, before);
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

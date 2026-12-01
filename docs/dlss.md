@@ -69,7 +69,7 @@ the fallback if DLSS does not start.
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
 | `VICTORY_DLSS_MV` | `x,y` | `1,1` | multipliers for the motion-vector scale |
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
-| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS. Without DLSS on Series X it is left out unless the scene is 1280x720 for a 1920x1080 output (the only sizes the shipping FSR4 tables accept) |
+| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS. Without DLSS or `VICTORY_PC_FSR` on Series X it is left out unless the scene is 1280x720 for a 1920x1080 output (the only sizes the shipping FSR4 tables accept) |
 | `VICTORY_PC_FSR` | `1` | off | AMD's PC FidelityFX upscaler in DLSS's place when DLSS is not on; needs `VICTORY_FSR_DIR` |
 | `VICTORY_FSR_DIR` | a folder | none | where `amd_fidelityfx_upscaler_dx12.dll` (AMD's PC FidelityFX) is; without it the title's own upscaling runs |
 
@@ -104,7 +104,9 @@ scale (title+0x28f1e7e) is set to the same scale, as the stock Series X image
 pairs them (2/3 each). Every patched instruction is checked against the stock
 bytes first (the test `patches_the_upscaler_path` does so with the retail
 executable). Image caches: `images\native-1440p-upscaler-<mode>-sdr` (with
-`VICTORY_NATIVE_1440P=1`), `images\upscaler-<mode>` (otherwise).
+`VICTORY_NATIVE_1440P=1` and no render height),
+`images\<height>p-to-1440p-upscaler-<mode>-sdr` (with `VICTORY_RENDER_1080P=1`
+or `VICTORY_RENDER_HEIGHT`), `images\upscaler-<mode>` (without a 1440p output).
 
 **At the dispatch.** On the title's thread the dispatch's textures are checked
 (host copies, states a shader can read or write); then a step is put into the
@@ -133,10 +135,11 @@ the direct queue is made through Streamline's device proxy (the native queue
 behind it runs everything); our swap chain is made through its factory proxy
 on the queue proxy. A list that recorded an upscaling is noted; when it is
 submitted, its depth and motion vectors become the latest. Each present (on
-the line's thread, `VICTORY_THIN=1`) then gets a frame token of the title's
-frame number, the latency markers (simulation, render submit, present), the
-constants and the depth and motion-vector tags in the states the submissions
-left them in (viewport 0), and frame generation is switched on; a present
+the line's thread, `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`) then gets a
+frame token of the title's frame number, the latency markers (simulation,
+render submit, present), the constants and the depth and motion-vector tags in
+the states the submissions left them in (viewport 0), and frame generation is
+switched on; a present
 without a new upscaling (menus, loads) switches it off and clears the tags.
 Reflex low latency is on while frame generation is on (it needs it), and off
 while it is ready but off: its pacing put the submitting thread to sleep in
@@ -184,7 +187,7 @@ says so once; a smaller DLSS mode leaves the card room.
   frame generation needs about 0.5 GB more at 1440p.
 - Latency: frame generation holds a frame back; it is meant for a base frame
   rate of 60 and up.
-- `slShutdown` is not called; the process ends with the title.
+- In a title run, `slShutdown` is not called; the process ends with the title.
 
 Credits: the DLSS and Streamline work this follows is readmet3xt-lab's
 (trustno1-coder/VIctory-NVIDIA); the FidelityFX description layouts and the

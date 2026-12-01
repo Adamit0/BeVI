@@ -453,6 +453,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::pool::trim_staging();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -892,25 +893,27 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        // Diagnostics: the software adapter, on which a shader's wild access
-        // is an access violation in this process (a crash report with the
-        // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
-            let adapter = warp_adapter()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            tracing::info!("host device on the software adapter (WARP)");
-        } else {
-            match high_performance_adapter() {
-                Some(adapter) => {
-                    let name = adapter
-                        .GetDesc1()
-                        .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
-                        .unwrap_or_default();
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-                    tracing::info!(adapter = %name, "host device on the high-performance GPU");
-                }
-                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        let (choice, adapter) = chosen_adapter()?;
+        match adapter {
+            // Diagnostics: the software adapter, on which a shader's wild
+            // access is an access violation in this process (a crash report
+            // with the address and instruction) instead of a GPU fault and
+            // driver reset.
+            Some(adapter) if choice == AdapterChoice::Software => {
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                tracing::info!("host device on the software adapter (WARP)");
             }
+            Some(adapter) => {
+                let name = adapter
+                    .GetDesc1()
+                    .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+                    .unwrap_or_default();
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                tracing::info!(adapter = %name, "host device on the high-performance GPU");
+            }
+            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        }
+        if choice != AdapterChoice::Software {
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1033,17 +1036,75 @@ fn high_performance_adapter() -> Option<IDXGIAdapter1> {
     }
 }
 
+/// The adapter the host device is made on, which [`create`] and
+/// [`device_adapter`] share: the software adapter with
+/// `VICTORY_D3D12_WARP` (diagnostics builds), D3D12's default with
+/// `VICTORY_ADAPTER=default`, else the high-performance one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AdapterChoice {
+    Software,
+    HighPerformance,
+    Default,
+}
+
+fn adapter_choice() -> AdapterChoice {
+    adapter_choice_for(
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP"),
+        std::env::var_os("VICTORY_ADAPTER").as_deref(),
+    )
+}
+
+fn adapter_choice_for(warp: bool, adapter: Option<&std::ffi::OsStr>) -> AdapterChoice {
+    if warp {
+        AdapterChoice::Software
+    } else if adapter.is_some_and(|v| v == std::ffi::OsStr::new("default")) {
+        AdapterChoice::Default
+    } else {
+        AdapterChoice::HighPerformance
+    }
+}
+
+/// The adapter [`adapter_choice`] names, if one is named: `None` is D3D12's
+/// default (with no high-performance adapter, as with
+/// `VICTORY_ADAPTER=default`).
+fn chosen_adapter() -> windows::core::Result<(AdapterChoice, Option<IDXGIAdapter1>)> {
+    let choice = adapter_choice();
+    let adapter = match choice {
+        AdapterChoice::Software => {
+            let adapter: IDXGIAdapter1 = warp_adapter()?.cast()?;
+            Some(adapter)
+        }
+        AdapterChoice::HighPerformance => high_performance_adapter(),
+        AdapterChoice::Default => None,
+    };
+    Ok((choice, adapter))
+}
+
+/// The adapter D3D12 makes a device on when none is named ([`chosen_adapter`]
+/// gives `None`): asked of D3D12, since it is not necessarily
+/// `EnumAdapters1(0)`. The device is only for its LUID and goes at once.
+fn default_adapter() -> Option<IDXGIAdapter1> {
+    // SAFETY: plain D3D12 object creation and DXGI queries.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        let luid = device?.GetAdapterLuid();
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
+            .ok()
+    }
+}
+
 /// The adapter the host device is made on, its name and LUID, for
-/// Streamline's feature probe: the one [`high_performance_adapter`] chooses,
-/// or the first (the default a device made with no adapter named is on).
+/// Streamline's feature probe: the one [`chosen_adapter`] chooses, or, when
+/// that asks for D3D12's default, the adapter D3D12 itself would make a
+/// device on.
 pub(crate) fn device_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    let adapter = match high_performance_adapter() {
+    let (_, chosen) = chosen_adapter().ok()?;
+    let adapter = match chosen {
         Some(adapter) => adapter,
-        // SAFETY: plain DXGI queries.
-        None => unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            factory.EnumAdapters1(0).ok()?
-        },
+        None => default_adapter()?,
     };
     // SAFETY: a live adapter.
     unsafe {
@@ -1201,6 +1262,27 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    /// The software switch wins, so the device and the probe agree;
+    /// `VICTORY_ADAPTER=default` asks for D3D12's default alone.
+    #[test]
+    fn the_device_and_the_probe_make_the_same_adapter_choice() {
+        use std::ffi::OsStr;
+        assert_eq!(adapter_choice_for(true, None), AdapterChoice::Software);
+        assert_eq!(
+            adapter_choice_for(true, Some(OsStr::new("default"))),
+            AdapterChoice::Software
+        );
+        assert_eq!(
+            adapter_choice_for(false, Some(OsStr::new("default"))),
+            AdapterChoice::Default
+        );
+        assert_eq!(adapter_choice_for(false, None), AdapterChoice::HighPerformance);
+        assert_eq!(
+            adapter_choice_for(false, Some(OsStr::new("high performance"))),
+            AdapterChoice::HighPerformance
+        );
+    }
 }
 
 /// The batches of clamped records in one scratch buffer
@@ -1261,6 +1343,10 @@ pub(crate) struct HostList {
     /// The copy of the colour without the interface (`crate::streamline`)
     /// recorded in the list, noted likewise; 0 for none.
     hudless: std::sync::atomic::AtomicU64,
+    /// Whether the list recorded a DLSS upscaling, which names the DLSS
+    /// viewport: its resources stay until the list is reset (its submission
+    /// has run) ([`crate::streamline::viewport_list_closed`]).
+    dlss_viewport: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2367,6 +2453,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// What [`HostList::hold`] keeps until the list is reset, after it has
+    /// run: things whose descriptor slots or memory may not be used again
+    /// before then.
+    held: Vec<Box<dyn Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3871,12 +3961,13 @@ fn late_line(frames: f64) {
     if late_exact() {
         let [pages, runs, bytes, paged] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         let u: Vec<f64> = UNDER.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let parts: [f64; 2] = crate::shadow::part_stats().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
              {runs:.0} changed runs, {:.2} MB; {:.2} ms going over {:.0} refreshes for {:.0} copies shaders may write, \
              {:.2} ms putting the bytes in ({:.2} of them comparing pages; {:.2} asking about {:.0} ranges, {:.0} kernel askings, \
              {:.0} of them refused, {:.2} ms in the kernel; {:.2} ms waiting for the copies' locks; of pages of copies in the card's memory {:.2} ms reading, \
-             {:.2} finding the changed words, {:.2} putting them in)",
+             {:.2} finding the changed words, {:.2} putting them in){}",
             bytes / (1 << 20) as f64,
             u[0] / 1e6,
             u[2],
@@ -3892,6 +3983,11 @@ fn late_line(frames: f64) {
             u[10] / 1e6,
             u[11] / 1e6,
             u[12] / 1e6,
+            if crate::shadow::under_parts() {
+                format!("; {:.0} of {:.0} 4 KiB parts compared (VICTORY_UNDER_PARTS)", parts[0], parts[0] + parts[1])
+            } else {
+                String::new()
+            },
         );
     }
 }
@@ -4354,6 +4450,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                dlss_viewport: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6639,6 +6736,7 @@ impl HostList {
         self.changed_something();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.release_dlss_viewport();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let deferred = std::mem::take(&mut *self.deferred());
         let states = std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner()));
@@ -6680,6 +6778,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.release_dlss_viewport();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -7602,6 +7701,12 @@ impl HostList {
         }
     }
 
+    /// Lets `what` go when the list is reset, after its last submission has
+    /// run: a descriptor slot a frame may still read is given back then.
+    pub(crate) fn hold(&self, what: Box<dyn Send>) {
+        self.deferred().held.push(what);
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -7612,6 +7717,20 @@ impl HostList {
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
         self.deferred().textures.contains(&key)
+    }
+
+    /// The list recorded an upscaling that names the DLSS viewport
+    /// (`crate::streamline`); true the first time since its reset.
+    pub(crate) fn mark_dlss_viewport(&self) -> bool {
+        !self.dlss_viewport.swap(true, Ordering::Relaxed)
+    }
+
+    /// The list was reset, or is let go: if it named the DLSS viewport,
+    /// tell [`crate::streamline`] that its commands have run.
+    fn release_dlss_viewport(&self) {
+        if self.dlss_viewport.swap(false, Ordering::Relaxed) {
+            crate::streamline::viewport_list_closed();
+        }
     }
 
     /// The list recorded upscaling `id` (`crate::streamline`).
@@ -7802,6 +7921,14 @@ impl HostList {
     }
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        // A list let go without a reset names the viewport no more: its
+        // commands were not submitted, or have run.
+        self.release_dlss_viewport();
+    }
+}
+
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7853,9 +7980,16 @@ impl std::hash::Hasher for AddressHash {
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
-/// those known to copy nothing, and those done on several threads.
+/// those known to copy nothing, those done on several threads, and those of
+/// the former dropped before any thread was woken for them
+/// ([`known_first`]).
 #[cfg(feature = "diagnostics")]
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FLUSHES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Since the last frame-rate line: the pieces [`cut_spans`] made beside the
+/// spans it was given (`VICTORY_REFRESH_SPLIT`).
+#[cfg(feature = "diagnostics")]
+static CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Since the last frame-rate line, of the refreshes ahead of a submission's
 /// steps ([`Batch::refresh_front`]), nanoseconds: finding the spans, telling
@@ -7952,8 +8086,9 @@ fn split_line(frames: f64) {
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
-         writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
-         several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
+         writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({:.0} \
+         before any thread, VICTORY_REFRESH_KNOWN), {:.0} on several threads, {:.1} one at a time in {:.0} before shader writes; copies \
+         and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
          for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
@@ -7965,6 +8100,7 @@ fn split_line(frames: f64) {
         f[0],
         f[1],
         f[2],
+        f[4],
         f[3],
         ms[9],
         ms[10] * 1e6,
@@ -7982,9 +8118,11 @@ fn split_line(frames: f64) {
         e[1] / 1e3,
     );
     let o: Vec<f64> = crate::watch::once_asks().iter().map(|&n| n as f64 / frames).collect();
+    let g: Vec<f64> = crate::watch::region_asks().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "the submission's one asking per frame: {:.1} ms asking ranges together, {:.0} kernel askings, {:.0} of them refused, \
-         {:.1} ms in the kernel; {:.1} ms asking the rest one by one, {:.0} kernel askings, {:.0} of them refused, {:.1} ms in the kernel",
+         {:.1} ms in the kernel; {:.1} ms asking the rest one by one, {:.0} kernel askings, {:.0} of them refused, {:.1} ms in the kernel \
+         (VICTORY_WATCH_REGIONS: {:.0} askings by close ranges, {:.0} by region)",
         o[0] / 1e6,
         o[1],
         o[2],
@@ -7993,16 +8131,20 @@ fn split_line(frames: f64) {
         o[5],
         o[6],
         o[7] / 1e6,
+        g[0],
+        g[1],
     );
     let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let cut = CUT.swap(0, Ordering::Relaxed) as f64 / frames;
     let top = std::mem::take(&mut *LONGEST_TOP.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!(
         "the refreshes ahead of the steps per frame: {:.1} ms finding the spans, {:.1} telling those known to copy nothing, {:.1} \
          asking the write watch ahead, {:.1} spread over threads, {:.1} letting the asking go; on all threads {:.1} ms for {:.0} \
-         textures, {:.1} for {:.0} copies refreshed, {:.1} telling those known to copy nothing; {:.1} flushes of many; of the \
-         finding {:.1} ms going over {:.0} steps (or the lists' copies, VICTORY_FRONT_LISTS); the longest piece of each \
-         spreading summed {:.1} ms, begun {:.1} ms after the spreading, {:.1} of them textures, {:.1} ms asking the write watch, \
-         {:.1} copying {:.2} MB; the longest of all {:.2} ms, {:#x}+{:#x}, texture {}, {:.2} asking, {:.2} copying {:.2} MB",
+         textures, {:.1} for {:.0} copies refreshed, {:.1} telling those known to copy nothing; {:.1} flushes of many; {:.0} more \
+         pieces cut for the threads (VICTORY_REFRESH_SPLIT is {}); of the finding {:.1} ms going over {:.0} steps (or the lists' \
+         copies, VICTORY_FRONT_LISTS); the longest piece of each spreading summed {:.1} ms, begun {:.1} ms after the spreading, \
+         {:.1} of them textures, {:.1} ms asking the write watch, {:.1} copying {:.2} MB; the longest of all {:.2} ms, {:#x}+{:#x}, \
+         texture {}, {:.2} asking, {:.2} copying {:.2} MB",
         r[0] / 1e6,
         r[1] / 1e6,
         r[2] / 1e6,
@@ -8014,6 +8156,8 @@ fn split_line(frames: f64) {
         r[9],
         r[7] / 1e6,
         r[11],
+        cut,
+        if refresh_split() { "on" } else { "off" },
         r[12] / 1e6,
         r[10],
         r[13] / 1e6,
@@ -8116,6 +8260,39 @@ mod wide_refresh_tests {
         assert!(wide_refresh_enabled(Some("1"), Some(1)));
         assert!(!wide_refresh_enabled(Some("0"), Some(16)));
         assert!(wide_refresh_enabled(Some("auto"), Some(4)));
+    }
+}
+
+/// Whether a submission's refreshes that are known to copy nothing are dropped
+/// before the wide threads and the flush's bookkeeping are reached
+/// (`VICTORY_REFRESH_KNOWN=1`; off by default).
+///
+/// Most of the steps a submission refreshes copy nothing (7,466 of 8,492 on the
+/// tester's RTX 5070 Ti, 2026-11-30). They were told so in the worker that was
+/// woken for them, one at a time. With this switch they are told so in one pass
+/// where the submission's asking has just run, before any thread is woken and
+/// before the flush counts them, and only what may have changed is spread. The
+/// copies refreshed, and so what the card sees, are the same.
+fn known_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| known_first_enabled(std::env::var_os("VICTORY_REFRESH_KNOWN").as_deref()))
+}
+
+fn known_first_enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+mod known_first_tests {
+    use super::known_first_enabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn known_refreshes_are_dropped_early_only_when_asked() {
+        assert!(!known_first_enabled(None));
+        assert!(!known_first_enabled(Some(OsStr::new("0"))));
+        assert!(!known_first_enabled(Some(OsStr::new("yes"))));
+        assert!(known_first_enabled(Some(OsStr::new("1"))));
     }
 }
 
@@ -8296,6 +8473,87 @@ impl FrontList {
 /// the steps, at each submission).
 fn front_lists() -> bool {
     crate::toggled!("VICTORY_FRONT_LISTS")
+}
+
+/// Whether a long span of [`Batch::refresh_front`] is cut into pieces the
+/// threads can share (`VICTORY_REFRESH_SPLIT=1`; off by default).
+///
+/// The spreading waits for its longest piece: the log's "longest of all",
+/// 17 ms of a frame's 24 ms of refreshes (RTX 5070 Ti laptop, the world,
+/// 2026-11-30). A span is one copy's bounding range; the copy's bytes are
+/// taken in pieces of 256 KiB either way (`Shadow::take_all`), but the span
+/// itself is one piece of work, so a thread takes it whole. Cut, each piece
+/// is taken by whichever thread is free.
+///
+/// Only copies the journal can answer for are cut (`Shadow::asked_ahead`):
+/// the submission's one asking already covers every span, so the pieces call
+/// no more of the kernel. View memory is left whole: the guards' lock takes
+/// a run of blocks at once, and more pieces would take it more often.
+fn refresh_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_SPLIT"))
+}
+
+/// The longest piece a span is cut into ([`refresh_split`]): whole pages, so
+/// that two pieces do not ask about one page twice.
+const SPLIT_PIECE: usize = 256 << 10;
+
+/// `[from, to)` cut on page lines into ranges of about [`SPLIT_PIECE`]
+/// bytes: no byte left out, none in two pieces.
+fn cut_range(from: usize, to: usize, most: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity((to - from).div_ceil(most));
+    let mut at = from;
+    while at < to {
+        // (The first cut may begin off a page line; from then on the pieces
+        // meet on one.)
+        let next = (at + most).div_ceil(crate::watch::PAGE) * crate::watch::PAGE;
+        let next = next.min(to);
+        out.push((at, next));
+        at = next;
+    }
+    out
+}
+
+/// [`refresh_split`]: the spans the journal answers for, cut ([`cut_range`]).
+fn cut_spans(spans: Vec<FrontSpan>, most: usize) -> Vec<FrontSpan> {
+    let mut pieces = Vec::with_capacity(spans.len());
+    for (shadow, from, to) in spans {
+        if to - from > most && shadow.asked_ahead() {
+            pieces.extend(cut_range(from, to, most).into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        } else {
+            pieces.push((shadow, from, to));
+        }
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod refresh_split_tests {
+    use super::{SPLIT_PIECE, cut_range};
+
+    /// The pieces cover the span, meet, and none is much longer than asked.
+    #[test]
+    fn a_span_is_cut_into_meeting_pieces() {
+        for (from, to) in [(0, 10 * SPLIT_PIECE), (1, 10 * SPLIT_PIECE + 7), (SPLIT_PIECE / 2, 3 * SPLIT_PIECE + 123)] {
+            let pieces = cut_range(from, to, SPLIT_PIECE);
+            assert_eq!(pieces.first().unwrap().0, from);
+            assert_eq!(pieces.last().unwrap().1, to);
+            assert!(pieces.len() > 1, "{from:#x}..{to:#x}");
+            for &(a, b) in &pieces {
+                assert!(a < b);
+                // Only the first cut begins off a page line.
+                assert!(b - a <= SPLIT_PIECE + crate::watch::PAGE, "{a:#x}..{b:#x}");
+            }
+            for pair in pieces.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_span_that_fits_is_left_whole() {
+        assert_eq!(cut_range(0, SPLIT_PIECE, SPLIT_PIECE), [(0, SPLIT_PIECE)]);
+    }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -8626,21 +8884,33 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // many: then beside the others. With [`known_first`] they are said so
+        // in one pass before any thread and before the spread counts them,
+        // however many: the asking before the front has run, or the ask_ahead
+        // below does, so the journal answers.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        let all_many = spans.len() > FEW;
+        let known = known_first();
+        let many = all_many && !known;
         #[cfg(feature = "diagnostics")]
         {
             front.front(0);
-            FRONT[11].fetch_add(u64::from(many), Ordering::Relaxed);
+            FRONT[11].fetch_add(u64::from(all_many), Ordering::Relaxed);
         }
-        if !many {
+        if !known && !all_many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        }
+        if refresh_split() {
+            #[cfg(feature = "diagnostics")]
+            let was = spans.len();
+            spans = cut_spans(spans, SPLIT_PIECE);
+            #[cfg(feature = "diagnostics")]
+            CUT.fetch_add((spans.len() - was) as u64, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         front.front(1);
@@ -8653,6 +8923,17 @@ impl Batch {
         {
             front.front(2);
             FRONT[8].fetch_add(due.len() as u64, Ordering::Relaxed);
+        }
+        if known {
+            #[cfg(feature = "diagnostics")]
+            let all = spans.len();
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            #[cfg(feature = "diagnostics")]
+            {
+                let skipped = (all - spans.len()) as u64;
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                FLUSHES[4].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -8846,10 +9127,13 @@ impl Batch {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
+        // once a frame: on the threads, below.) With [`known_first`] they are
+        // all told so in one pass after the asking below, before any thread
+        // and before the spread counts them.
         const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        let known = light && known_first();
+        if light && !known && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -8872,6 +9156,21 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        if known {
+            // The asking stands now: what it found lets the copies that would
+            // copy nothing be told so here, before a thread is woken for them.
+            let started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let all = self.refreshes.len();
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                let skipped = (all - self.refreshes.len()) as u64;
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                FLUSHES[4].fetch_add(skipped, Ordering::Relaxed);
+            }
+        }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -8885,7 +9184,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if !known && refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
@@ -9485,6 +9784,15 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            {
+                let released = crate::descriptor::host::RELEASED_HOLDS.load(Ordering::Relaxed);
+                if released > 0 {
+                    tracing::info!(
+                        "dynamic descriptor slots given back whose hold was let go, since the start: {released} \
+                         (VICTORY_RELEASE_TABLE_HOLDS=1)"
+                    );
+                }
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest] =
@@ -9554,7 +9862,8 @@ impl Meter {
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); hashes in {} buffers of their own and {} pieces \
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); {} gaps of {:.0} bytes joined into those ranges \
+                     (VICTORY_CARD_COPY_JOIN={}); hashes in {} buffers of their own and {} pieces \
                      of {} shared ones (VICTORY_POOLED_HASHES)",
                     card[7],
                     card[8] >> 20,
@@ -9566,6 +9875,9 @@ impl Meter {
                     per_frame(4) / 1e6,
                     per_frame(5),
                     per_frame(6) / 1e3,
+                    per_frame(10),
+                    per_frame(11),
+                    if crate::shadow::copy_join_gap() > 0 { "on" } else { "off" },
                     HASHES[0].load(Ordering::Relaxed),
                     HASHES[1].load(Ordering::Relaxed),
                     HASHES[2].load(Ordering::Relaxed),

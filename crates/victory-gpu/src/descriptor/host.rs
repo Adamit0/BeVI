@@ -1646,6 +1646,10 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// Dynamic slots given back whose hold was let go since the start
+/// (`VICTORY_RELEASE_TABLE_HOLDS=1`).
+pub(crate) static RELEASED_HOLDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -2537,6 +2541,17 @@ impl HostHeap {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            if Self::release_slot_holds() {
+                // Under `next`'s lock (the slots are still taken): another
+                // table cannot take them until their old descriptors are
+                // null and what they held is given back.
+                for index in (self.count + at)..(self.count + end as u32) {
+                    if self.kept_in(index).is_some() {
+                        self.make_null(index);
+                        RELEASED_HOLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             slots.fill(false);
         }
     }
@@ -2677,6 +2692,24 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// Whether a dynamic slot given back lets go what it showed at once
+    /// (`VICTORY_RELEASE_TABLE_HOLDS=1`; off by default). A table's slots are
+    /// given back when its list has run (`crate::draw::State::tables_done`),
+    /// but they went on holding the host copies they showed until another
+    /// table took them: windows outside buffers (and title buffer copies)
+    /// stayed alive for slots nothing read any more, so the idle sweep could
+    /// not let them go. With the switch each slot is made null and its hold
+    /// given back as it is released; a list the title runs again without a
+    /// reset then reads null from slots another table may already have taken
+    /// (that shortcut is broken either way).
+    ///
+    /// The null descriptor keeps a stale read from reaching memory that was
+    /// given back, which would lose the device.
+    fn release_slot_holds() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_RELEASE_TABLE_HOLDS").is_some_and(|v| v == "1"))
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).

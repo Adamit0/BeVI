@@ -349,12 +349,58 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Whether a submission's ranges are merged by region
+/// (`VICTORY_WATCH_REGIONS=1`; off by default): the ranges of one
+/// write-watched allocation are asked about together, as far apart as one
+/// answer holds ([`AHEAD_MAX`]), instead of one asking per range (region: one
+/// reservation of the kernel's write watch; an asking that crosses one is
+/// refused and halved). What the answers find written is noted as
+/// before, so nothing written is missed.
+fn regions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_REGIONS"))
+}
+
+/// Since the last frame line, with `VICTORY_WATCH_REGIONS`: the askings the
+/// ranges would have taken under the old gap, and those they took by region.
+#[cfg(feature = "diagnostics")]
+static REGION: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`REGION`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn region_asks() -> [u64; 2] {
+    [0, 1].map(|i| REGION[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `pieces` (page ranges, in order) as the groups to ask about together:
+/// pieces whose first is within `gap` of the group's last, and whose whole
+/// span is at most [`AHEAD_MAX`] pages.
+fn ahead_groups(pieces: &[(usize, usize)], gap: usize) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last.saturating_add(gap)
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        groups.push(i..k);
+        i = k;
+    }
+    groups
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
-/// [`writes`] of each: ranges close together are one asking, and `writes`
-/// then answers from the journal until [`ask_ahead_done`]. The world's
-/// submissions refresh thousands of host copies (6,664 askings a frame,
-/// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
-/// left to `writes`.
+/// [`writes`] of each: ranges close together are one asking (with
+/// [`regions`], every range of one region is), and `writes` then answers from
+/// the journal until [`ask_ahead_done`]. The world's submissions refresh
+/// thousands of host copies (6,664 askings a frame, 456 ms, in run 14).
+/// Ranges that are not write-watched, or lie alone, are left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -374,20 +420,34 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+    if regions() {
+        let groups = ahead_groups(&pieces, AHEAD_MAX);
+        #[cfg(feature = "diagnostics")]
         {
-            last = last.max(pieces[k].1);
-            k += 1;
+            use std::sync::atomic::Ordering::Relaxed;
+            REGION[0].fetch_add(ahead_groups(&pieces, AHEAD_GAP).len() as u64, Relaxed);
+            REGION[1].fetch_add(groups.len() as u64, Relaxed);
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-        i = k;
+        for group in groups {
+            ask_run(&pieces[group], &mut asked, &mut written);
+        }
+    } else {
+        // As before: what is closer than [`AHEAD_GAP`] is one asking.
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+            i = k;
+        }
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -672,8 +732,8 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
-/// write-watched does. A piece alone is left to [`writes`]. Adds what was
-/// asked to `asked` and the pages found written to `written`.
+/// write-watched does. A piece alone is left to [`writes`]. Adds what was asked to `asked`
+/// and the pages found written to `written`.
 fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
     if pieces.len() < 2 {
         return;
@@ -2862,6 +2922,19 @@ mod parts_tests {
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
     }
+
+    /// Merging by region puts ranges of one allocation together however far
+    /// apart they lie, up to what one answer holds.
+    #[test]
+    fn ranges_of_a_region_are_asked_about_together() {
+        let far = (16 << 20) / PAGE;
+        let pieces = [(10, 11), (10 + far, 10 + far + 1)];
+        assert_eq!(ahead_groups(&pieces, AHEAD_GAP).len(), 2);
+        assert_eq!(ahead_groups(&pieces, AHEAD_MAX).len(), 1);
+        // No asking covers more than its answer can hold, however close.
+        let pieces = [(0, 1), (AHEAD_MAX + 1, AHEAD_MAX + 2)];
+        assert_eq!(ahead_groups(&pieces, AHEAD_MAX).len(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -3565,6 +3638,11 @@ mod tests {
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             assert_ne!(one, 0);
             assert_ne!(two, 0);
+            // What the guard knows is by address, and the OS gives a test
+            // the addresses of earlier tests' views: told as mapped anew,
+            // as the runtime tells it, none of that is taken for this one's.
+            title_memory_remapped(one, bytes);
+            title_memory_remapped(two, bytes);
             crate::inplace::title_memory_view(one, bytes, section as usize, 0);
             crate::inplace::title_memory_view(two, bytes, section as usize, 0);
             (section as usize, one, two)

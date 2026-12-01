@@ -512,4 +512,81 @@ mod tests {
         assert_eq!(pair(Some("1,2,3")), [1.0, 1.0]);
         assert_eq!(pair(Some("x,1")), [1.0, 1.0]);
     }
+
+    /// A driver-side DLSS override answers every mode with the same small
+    /// optimal size; `record` then offers each mode at its maximum. The
+    /// smallest maximum that holds the scene is chosen (here performance's
+    /// exact render size), where the override's single optimal fits none.
+    #[test]
+    fn a_driver_override_is_offered_at_each_modes_maximum() {
+        let out = [1920, 1080];
+        let render = [1280, 720];
+        let max = |mode: u32| {
+            Some(match mode {
+                abi::DLSS_DLAA => out,
+                abi::DLSS_MAX_QUALITY => [1707, 960],
+                abi::DLSS_BALANCED => [1485, 835],
+                abi::DLSS_MAX_PERFORMANCE => [1280, 720],
+                abi::DLSS_ULTRA_PERFORMANCE => [853, 480],
+                _ => return None,
+            })
+        };
+        assert_eq!(pick_mode(render, out, max), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_mode(render, out, |_| Some([960, 540])), None);
+    }
+
+    /// Modes whose optimal sizes have the same area are equally good to
+    /// `pick_mode`; the earlier one in [`MODES`] wins, so a tie keeps the
+    /// larger render size (the higher quality) rather than whichever the
+    /// driver answered first.
+    #[test]
+    fn ties_keep_the_earlier_mode() {
+        let out = [1920, 1080];
+        let render = [1000, 600];
+        // 1280x720 and 1440x640 are both 921,600 pixels and both hold the
+        // scene; quality comes before performance in MODES.
+        assert_eq!(1280 * 720, 1440 * 640);
+        let areas = |mode: u32| match mode {
+            abi::DLSS_MAX_QUALITY => Some([1280, 720]),
+            abi::DLSS_MAX_PERFORMANCE => Some([1440, 640]),
+            _ => None,
+        };
+        assert_eq!(pick_mode(render, out, areas), Some(abi::DLSS_MAX_QUALITY));
+        // Even the same size: the first mode in MODES.
+        let same = |mode: u32| {
+            matches!(mode, abi::DLSS_MAX_QUALITY | abi::DLSS_MAX_PERFORMANCE).then_some([1280, 720])
+        };
+        assert_eq!(pick_mode(render, out, same), Some(abi::DLSS_MAX_QUALITY));
+    }
+
+    /// A size is taken at the render and output edges (DLSS takes a smaller
+    /// render as a sub-rectangle) but not past either.
+    #[test]
+    fn only_sizes_between_the_render_and_the_output_count() {
+        let out = [1920, 1080];
+        let render = [1280, 720];
+        let only = |mode: u32, size: [u32; 2]| move |m: u32| (m == mode).then_some(size);
+        assert_eq!(pick_mode(render, out, only(abi::DLSS_MAX_QUALITY, render)), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(pick_mode(render, out, only(abi::DLSS_DLAA, out)), Some(abi::DLSS_DLAA));
+        assert_eq!(pick_mode(render, out, only(abi::DLSS_MAX_QUALITY, [1279, 720])), None);
+        assert_eq!(pick_mode(render, out, only(abi::DLSS_MAX_QUALITY, [1921, 1080])), None);
+    }
+
+    /// Motion vectors in UVs of the render (or of the display) are made
+    /// render pixels by Streamline's scale, and an empty size cannot make
+    /// that divide by zero.
+    #[test]
+    fn motion_vector_scale_uses_the_motion_size() {
+        let mut c = camera(0);
+        c.render = [1920, 1080];
+        c.motion_scale = [960.0, 540.0];
+        assert_eq!(c.motion_size(), c.render);
+        assert_eq!(c.mvec_scale([2.0, -3.0]), [1.0, -1.5]);
+        c.flags = FFX_DISPLAY_RESOLUTION_MOTION_VECTORS;
+        c.motion_scale = [1280.0, 720.0];
+        assert_eq!(c.mvec_scale([1.0, 1.0]), [0.5, 0.5]);
+        c.render = [0, 0];
+        c.output = [0, 0];
+        assert_eq!(c.mvec_scale([1.0, 1.0]), [1280.0, 720.0]);
+    }
 }

@@ -10,7 +10,7 @@
 //! temporal accumulation.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -42,22 +42,51 @@ void cs(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-/// Upscalings recorded at once: a slot's two views are written again only
-/// after this many more, long after the frame that read them has run.
+/// Descriptor slots for upscalings. A slot's two views are written again
+/// only after the list that last used it is reset, once its submission has
+/// run ([`crate::host::HostList::hold`]); while all are held the upscaling
+/// is not recorded, as a draw without a free descriptor table is not.
 const RING: u32 = 32;
+
+/// The first free slot of `free`, taken, if there is one.
+fn take_slot(free: &AtomicU32) -> Option<u32> {
+    let mut now = free.load(Relaxed);
+    loop {
+        let slot = now.trailing_zeros();
+        if slot >= RING {
+            return None;
+        }
+        match free.compare_exchange_weak(now, now & !(1 << slot), Relaxed, Relaxed) {
+            Ok(_) => return Some(slot),
+            Err(seen) => now = seen,
+        }
+    }
+}
 
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     step: u32,
-    next: u32,
+    /// Slots no list that may still read them holds, one bit each.
+    free: AtomicU32,
 }
-// SAFETY: D3D12 objects are free-threaded; `next` is behind the mutex.
+// SAFETY: D3D12 objects are free-threaded; `free` is atomic.
 unsafe impl Send for Pass {}
 
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 static RAN: AtomicU64 = AtomicU64::new(0);
+
+/// A slot a list's dispatch reads: given back when that list is reset,
+/// after its submission has run.
+struct Lease(u32);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(p) = PASS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            p.free.fetch_or(1 << self.0, Relaxed);
+        }
+    }
+}
 
 fn compile() -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
@@ -88,7 +117,7 @@ impl Pass {
                 NodeMask: 0,
             })?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            Ok(Pass { root, pso, views, step, next: 0 })
+            Ok(Pass { root, pso, views, step, free: AtomicU32::new(u32::MAX) })
         }
     }
 }
@@ -118,9 +147,11 @@ fn read_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 /// Records the pass into `list`: `source` (in a shader-readable state) at
 /// `render` of its size, into all of `output` (in the unordered access
-/// state), at `size`. Whether it was recorded.
+/// state), at `size`. Whether it was recorded. The list holds the slot it
+/// uses until it is reset, after its submission has run.
 pub(crate) fn record(
     host: &Host,
+    host_list: &crate::host::HostList,
     list: &ID3D12GraphicsCommandList,
     source: &ID3D12Resource,
     render: [u32; 2],
@@ -135,19 +166,30 @@ pub(crate) fn record(
     if s.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || o.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS {
         return false;
     }
-    let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
-    if pass.is_none() {
-        match Pass::new(host) {
-            Ok(p) => *pass = Some(p),
-            Err(e) => {
-                tracing::warn!(error = %e, "fallback upscaling: the pass was not made");
-                return false;
+    let (slot, root, pso, views, step) = {
+        let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
+        if pass.is_none() {
+            match Pass::new(host) {
+                Ok(p) => *pass = Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "fallback upscaling: the pass was not made");
+                    return false;
+                }
             }
         }
-    }
-    let Some(p) = pass.as_mut() else { return false };
-    let slot = p.next % RING;
-    p.next = p.next.wrapping_add(1);
+        let Some(p) = pass.as_ref() else { return false };
+        let Some(slot) = take_slot(&p.free) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!("fallback upscaling: every descriptor slot is held by a list not reset yet; this upscaling was not recorded")
+            });
+            return false;
+        };
+        (slot, p.root.clone(), p.pso.clone(), p.views.clone(), p.step)
+    };
+    // The slot is written again only once this list is reset, after its
+    // submission has run: not while the card may still read it.
+    host_list.hold(Box::new(Lease(slot)));
     let size = [size[0].min(o.Width as u32), size[1].min(o.Height)];
     let scale = [render[0] as f32 / s.Width as f32, render[1] as f32 / s.Height as f32].map(|v| v.clamp(0.0, 1.0));
     let texels = [s.Width as f32, s.Height as f32];
@@ -163,11 +205,12 @@ pub(crate) fn record(
         high[0].to_bits(),
         high[1].to_bits(),
     ];
-    // SAFETY: an open list, live resources, a slot no frame in flight reads.
+    // SAFETY: an open list, live resources, a slot no submission can still
+    // read (held by the list until it is reset).
     unsafe {
-        let cpu = p.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = p.views.GetGPUDescriptorHandleForHeapStart();
-        let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + ((2 * slot + i) * p.step) as usize };
+        let cpu = views.GetCPUDescriptorHandleForHeapStart();
+        let gpu = views.GetGPUDescriptorHandleForHeapStart();
+        let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + ((2 * slot + i) * step) as usize };
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: read,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -181,11 +224,11 @@ pub(crate) fn record(
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
         };
         host.device.CreateUnorderedAccessView(output, None, Some(&uav), at(1));
-        list.SetDescriptorHeaps(&[Some(p.views.clone())]);
-        list.SetComputeRootSignature(&p.root);
-        list.SetPipelineState(&p.pso);
+        list.SetDescriptorHeaps(&[Some(views.clone())]);
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
         list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-        list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) });
+        list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * step) });
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         // What reads the output next sees all of it.
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -222,7 +265,7 @@ pub(crate) fn record_on(host_list: &crate::host::HostList, up: &Upscale) -> bool
     if read & SHADER_READ == 0 || write != UNORDERED {
         return false;
     }
-    if !record(host, &host_list.list, &source, render, &target, size) {
+    if !record(host, host_list, &host_list.list, &source, render, &target, size) {
         return false;
     }
     crate::external::output_written(output);
@@ -245,6 +288,28 @@ pub fn upscale(up: &Upscale) -> bool {
     }
     let up = *up;
     crate::list::external(up.list, Box::new(move |host_list| record_on(host_list, &up)))
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::{RING, take_slot};
+
+    /// A slot is handed out once until it is given back, and none is handed
+    /// out while all are held: no slot is written while a list may read it.
+    #[test]
+    fn a_held_slot_is_not_handed_out_again() {
+        let free = std::sync::atomic::AtomicU32::new(u32::MAX);
+        let mut slots = Vec::new();
+        for _ in 0..RING {
+            slots.push(take_slot(&free).expect("a free slot"));
+        }
+        assert_eq!(take_slot(&free), None);
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), RING as usize);
+        free.fetch_or(1 << slots[7], std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(take_slot(&free), Some(slots[7]));
+    }
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
@@ -304,7 +369,7 @@ mod tests {
                 crate::host::transition(&source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
-            assert!(record(host, cmds, &source, [2, 1], &output, [4, 1]));
+            assert!(record(host, &list, cmds, &source, [2, 1], &output, [4, 1]));
             cmds.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
             list.close();
@@ -325,5 +390,52 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::{read_format, store_format};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// Storing maps a texture's own format and its typeless family to the
+    /// typed one a compute shader can write; sRGB and others take no UAV.
+    #[test]
+    fn storing_maps_the_typeless_families() {
+        for (from, to) in [
+            (DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM),
+            (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ] {
+            assert_eq!(store_format(from), Some(to), "{:#x}", from.0);
+        }
+        for format in [
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            DXGI_FORMAT_R32_FLOAT,
+        ] {
+            assert_eq!(store_format(format), None, "{:#x}", format.0);
+        }
+    }
+
+    /// Reading is storing, plus the sRGB and BGRA formats; a BGRA typeless
+    /// source is read as BGRA unorm.
+    #[test]
+    fn reading_adds_the_srgb_and_bgra_formats() {
+        assert_eq!(read_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(read_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), Some(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
+        assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(read_format(DXGI_FORMAT_R16G16B16A16_UNORM), None);
+        assert_eq!(read_format(DXGI_FORMAT_R32_FLOAT), None);
+        assert_eq!(read_format(DXGI_FORMAT_UNKNOWN), None);
     }
 }

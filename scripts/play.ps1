@@ -10,8 +10,9 @@
 #               1920x1080 and scaled up by its own temporal pass (DexNom's patch, the one
 #               retail build): the card worked 40-45 ms a frame instead of 53. Undone with
 #               -More @{VICTORY_RENDER_1080P='0'}; VICTORY_NATIVE_1440P='1' draws the scene at 1440p
-# -RenderHeight 900 or 720: the scene drawn at 1600x900 or 1280x720 instead (output still 1440p):
-#               at 720p the card worked 27 ms a frame instead of 56 (2026-11-28), a softer picture
+# -RenderHeight 720, 900 or 1080: the scene drawn at 1280x720, 1600x900 or 1920x1080 instead
+#               (output still 1440p): at 720p the card worked 27 ms a frame instead of 56 (2026-11-28),
+#               a softer picture
 # -Dlss         quality, balanced, performance, ultraperformance or dlaa: DLSS in place of the
 #               title's FidelityFX upscaling, the scene at that mode's scale in a 1440p output
 #               (VICTORY_DLSS=1, VICTORY_DLSS_MODE, VICTORY_NATIVE_1440P=1; experimental,
@@ -51,7 +52,7 @@ $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '2.5'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '2.5'; VICTORY_D3D12_DRED = 'light'
 }
 if ($Nvidia) {
     $settings.VICTORY_D3D12_BACKGROUND = '0'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
