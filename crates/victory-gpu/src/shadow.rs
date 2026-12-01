@@ -353,9 +353,10 @@ fn list_carded(shadow: &Arc<Shadow>) {
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
-/// bytes and their "before" twins' bytes.
-pub(crate) fn card_stats() -> [u64; 10] {
-    let mut out = [0u64; 10];
+/// bytes and their "before" twins' bytes; and the gaps [`copy_join_gap`]
+/// joined, and their bytes.
+pub(crate) fn card_stats() -> [u64; 12] {
+    let mut out = [0u64; 12];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
@@ -364,6 +365,8 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    out[10] = GAP_JOINED[0].swap(0, Ordering::Relaxed);
+    out[11] = GAP_JOINED[1].swap(0, Ordering::Relaxed);
     out
 }
 
@@ -638,8 +641,9 @@ impl SentRuns {
 
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
-/// they touch. The ranges are taken: the caller copies them to the card's
-/// side (`Host::card_before`).
+/// they touch (and, with [`copy_join_gap`], over a small gap no shader may
+/// write). The ranges are taken: the caller copies them to the card's side
+/// (`Host::card_before`).
 ///
 /// With [`relay`], `sent_as` is the number of the send that takes them
 /// (`crate::host`'s order of the queue): each range is noted with it, in
@@ -651,6 +655,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     let mut out = Vec::new();
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let gap = copy_join_gap();
     for weak in touched {
         let Some(shadow) = weak.upgrade() else {
             continue;
@@ -661,7 +666,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let mut ranges = joined(std::mem::take(&mut *dirty));
+                // A gap no shader may write holds what the card already has:
+                // copying it too is one call fewer, the same bytes on the card.
+                if gap > 0 {
+                    let free = |from, to| !shadow.writes_pending_offsets(from, to);
+                    let (joined_gaps, joined_bytes) = join_over_gaps(&mut ranges, gap, free);
+                    GAP_JOINED[0].fetch_add(joined_gaps as u64, Ordering::Relaxed);
+                    GAP_JOINED[1].fetch_add(joined_bytes as u64, Ordering::Relaxed);
+                }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -794,6 +807,48 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
+/// The largest gap between two changed ranges of a copy in the card's
+/// memory that goes up as one copy (`VICTORY_CARD_COPY_JOIN=1`; off by
+/// default). One cache line: below that the gap is cheaper to copy than
+/// another copy call and the barriers it brings. The bytes of the gap are
+/// the card's already, unless a shader may write it, and those gaps are left
+/// (`Shadow::writes_pending_offsets`): what the card sees does not change.
+pub(crate) fn copy_join_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        if std::env::var_os("VICTORY_CARD_COPY_JOIN").is_some_and(|v| v == "1") { 64 } else { 0 }
+    })
+}
+
+/// Since the last frame-rate line, with [`copy_join_gap`]: gaps joined, and
+/// their bytes ([`card_stats`]).
+static GAP_JOINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `ranges` (in order, as [`joined`] leaves them) with those a gap of at
+/// most `gap` bytes apart joined, where `free` says the gap holds no shader
+/// write; returns the gaps joined and their bytes.
+fn join_over_gaps(
+    ranges: &mut Vec<(usize, usize)>,
+    gap: usize,
+    mut free: impl FnMut(usize, usize) -> bool,
+) -> (usize, usize) {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let (mut gaps, mut bytes) = (0, 0);
+    for &(from, to) in ranges.iter() {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            Some(last) if from - last.1 <= gap && free(last.1, from) => {
+                gaps += 1;
+                bytes += from - last.1;
+                last.1 = to;
+            }
+            _ => out.push((from, to)),
+        }
+    }
+    *ranges = out;
+    (gaps, bytes)
+}
+
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
 /// or touch as one, in order: every piece of `runs` is in the result once
 /// and no other piece is. Ranges sent up lie close together (514 a frame
@@ -857,7 +912,9 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{
+        CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, join_over_gaps, joined, joined_piece_runs,
+    };
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -936,6 +993,23 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// A small gap is joined only where no shader may write it, and only up
+    /// to its size: the bytes the card sees stay those it had.
+    #[test]
+    fn ranges_join_over_a_small_gap_only_where_nothing_writes() {
+        let busy = [(25, 26)];
+        let free = |from: usize, to: usize| !busy.iter().any(|&(a, b)| a < to && b > from);
+        let mut ranges = vec![(0, 4), (8, 12), (20, 24), (30, 34), (50, 54)];
+        let (gaps, bytes) = join_over_gaps(&mut ranges, 8, free);
+        assert_eq!(ranges, [(0, 24), (30, 34), (50, 54)], "a busy gap and a long gap stay");
+        assert_eq!((gaps, bytes), (2, 12));
+        let mut none = vec![(0, 4), (5, 9)];
+        assert_eq!(join_over_gaps(&mut none, 0, |_, _| true), (0, 0), "0 is off");
+        assert_eq!(none, [(0, 4), (5, 9)]);
+        let mut empty = Vec::new();
+        assert_eq!(join_over_gaps(&mut empty, 8, |_, _| true), (0, 0));
     }
 }
 
@@ -3649,6 +3723,16 @@ impl Shadow {
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
         self.pending_any.load(Ordering::Acquire)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+    }
+
+    /// Whether one of those submissions may be writing the copy's offsets
+    /// `[from, to)` ([`Shadow::writes_pending_in`] of their title addresses).
+    pub(crate) fn writes_pending_offsets(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        let start = self.start as usize;
+        self.writes_pending_in(start + from, start + to)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
